@@ -1,0 +1,11 @@
+{
+    "display_name": "Chronicle - automatic per-chat memory, threads, timeline and scene histories",
+    "loading_order": 58,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "kiwizilla",
+    "version": "1.4.0",
+    "homePage": ""
+}
