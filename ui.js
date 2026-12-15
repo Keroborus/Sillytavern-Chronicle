@@ -22,8 +22,56 @@ const ui = { root: null, dock: null, view: null, section: 'memories', filter: 'a
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const icon = (name) => `<i class="fa-solid ${name}" aria-hidden="true"></i>`;
 const isPhone = () => window.matchMedia?.('(max-width: 760px)').matches;
-const uiCfg = () => { const c = app.cfg(); c.ui = Object.assign({ mode: 'full', x: null, y: null, w: 440, h: 680, view: 'all', floatView: 'now', minimized: false }, c.ui); return c.ui; };
-const isFloat = () => uiCfg().mode === 'float';
+const uiCfg = () => { const c = app.cfg(); c.ui = Object.assign({ mode: 'full', x: null, y: null, w: 440, h: 680, view: 'all', floatView: 'now', minimized: false, dockW: 400, dockSide: 'right', dockOpen: false }, c.ui); return c.ui; };
+/** 1.6: docked as a column beside the chat (wide screens only; narrower, the column is a window). */
+function canDock() {
+    if (window.innerWidth < 1001) return false;
+    // keep the chat readable: with the tracker's column open too, the chat needs about 520px between them
+    const h = document.documentElement.classList;
+    const ts = h.contains('tks-bn-docked') && !h.contains('tks-bn-dock-over') ? (document.getElementById('tks-banner')?.getBoundingClientRect().width || 0) + 20 : 0;
+    const want = Math.max(320, Math.min(600, Number(uiCfg().dockW) || 400));
+    const st = document.documentElement.style;
+    const rail = (parseFloat(st.getPropertyValue('--tc-rail-l')) || 0) + (parseFloat(st.getPropertyValue('--tc-rail-r')) || 0);
+    return window.innerWidth - rail - ts - want >= 520;
+}
+const isDock = () => uiCfg().mode === 'dock' && canDock();
+const isFloat = () => uiCfg().mode === 'float' || (uiCfg().mode === 'dock' && !canDock());
+/** The window or the column: one narrow column with the Now view. */
+const isWin = () => isFloat() || isDock();
+/** The window, the column, or any phone: one column, a strip of sections instead of the rail. */
+const compact = () => isWin() || isPhone();
+/** The column's side: away from the tracker's dock when that's docked, else Chronicle's own setting. */
+function dockSide() {
+    const h = document.documentElement.classList;
+    if (h.contains('tks-bn-docked')) return h.contains('tks-bn-dock-left') ? 'right' : 'left';
+    return uiCfg().dockSide === 'left' ? 'left' : 'right';
+}
+const dockW = () => Math.max(320, Math.min(600, Number(uiCfg().dockW) || 400));
+/** Where SillyTavern's menu is (Yggdrasil's menu rail can sit on any edge): the column stays out of its way.
+ *  Tracker Styles measures the same thing into the same variables. */
+function measureRail() {
+    const h = document.documentElement;
+    const el = document.getElementById('top-settings-holder') || document.getElementById('top-bar');
+    let t = 0, l = 0, r = 0, b = 0;
+    const r0 = el?.getBoundingClientRect();
+    if (r0 && r0.width > 0 && r0.height > 0 && getComputedStyle(el).display !== 'none') {
+        const W = window.innerWidth, H = window.innerHeight;
+        if (r0.width >= r0.height) { if (r0.top + r0.height / 2 < H / 2) t = r0.bottom; else b = H - r0.top; }
+        else if (r0.left + r0.width / 2 < W / 2) l = r0.right; else r = W - r0.left;
+    }
+    for (const [k, v] of [['t', t], ['l', l], ['r', r], ['b', b]]) {
+        const px = `${Math.max(0, Math.round(v))}px`;
+        if (h.style.getPropertyValue(`--tc-rail-${k}`) !== px) h.style.setProperty(`--tc-rail-${k}`, px);
+    }
+}
+/** The chat makes room for the column (see style.css: html.chr-docked #sheld). */
+function setRoom(on) {
+    measureRail();
+    const h = document.documentElement;
+    h.classList.toggle('chr-docked', on);
+    h.classList.toggle('chr-dock-left', on && dockSide() === 'left');
+    if (on) h.style.setProperty('--chr-dock-w', `${dockW()}px`); else h.style.removeProperty('--chr-dock-w');
+}
 const TONE = (t) => `var(--chr-t-${t || 'fact'})`;
 const PALETTE = ['#e8a58c', '#8cc78a', '#b5a3f0', '#79a8e0', '#e6b45e', '#e88aa8', '#5fc4b8', '#d9a0e0'];
 const personColor = (name) => { let h = 0; for (const ch of String(name)) h = (h * 31 + ch.charCodeAt(0)) >>> 0; return PALETTE[h % PALETTE.length]; };
@@ -52,8 +100,22 @@ function build() {
     r.addEventListener('change', (e) => onChange(e));
     r.addEventListener('input', (e) => onInput(e));
     r.addEventListener('focusout', () => setTimeout(() => { if (ui.pending && !r.contains(document.activeElement)) { ui.pending = false; render(); } }, 0));
-    r.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !isFloat()) { e.stopPropagation(); close(); } });
+    r.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !isWin()) { e.stopPropagation(); close(); } });
     r.addEventListener('pointerdown', (e) => {
+        if (isDock() && e.target.closest('.chr-dock-grip')) {
+            e.preventDefault();
+            const left = dockSide() === 'left';
+            const move = (ev) => {
+                uiCfg().dockW = Math.round(Math.max(320, Math.min(600, left ? ev.clientX : window.innerWidth - ev.clientX)));
+                r.style.width = `${dockW()}px`;
+                setRoom(true);
+            };
+            const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); document.documentElement.classList.remove('chr-resizing'); app.saveCfg(); };
+            document.documentElement.classList.add('chr-resizing');
+            window.addEventListener('pointermove', move);
+            window.addEventListener('pointerup', up);
+            return;
+        }
         if (!isFloat() || isPhone()) return;
         const bar = e.target.closest('.chr-top');
         if (!bar || e.target.closest('button, input, select, a, label, summary, [role="tab"]')) return;
@@ -79,21 +141,48 @@ function build() {
         t = setTimeout(() => { Object.assign(uiCfg(), { w: r.offsetWidth, h: r.offsetHeight }); app.saveCfg(); render(); }, 300);
     }).observe(r);
     window.addEventListener('resize', () => { if (isOpen()) applyMode(); });
+    // the tracker's dock moving sides (or coming and going) moves the column to the other side
+    let lastKey = null;
+    new MutationObserver(() => {
+        if (!isOpen() || uiCfg().mode !== 'dock') return;
+        const key = `${canDock()}|${dockSide()}`;
+        if (key !== lastKey) { lastKey = key; applyMode(); render(); }
+    }).observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+    let mq = 0;
+    const one = () => { if (isOpen() && isDock()) { measureRail(); if (!canDock()) { applyMode(); render(); } } };
+    const remeasure = () => { cancelAnimationFrame(mq); mq = requestAnimationFrame(one); setTimeout(one, 150); setTimeout(one, 500); };
+    const holder = document.getElementById('top-settings-holder');
+    if (holder && window.ResizeObserver) new ResizeObserver(remeasure).observe(holder);
+    const rmo = new MutationObserver(remeasure);
+    rmo.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+    rmo.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+    window.addEventListener('resize', remeasure);
+    document.getElementById('top-settings-holder')?.addEventListener('transitionend', remeasure);
 
     const d = document.createElement('button');
     d.className = 'chr-dock';
     d.type = 'button';
     d.hidden = true;
     d.addEventListener('click', () => { uiCfg().minimized = false; app.saveCfg(); d.hidden = true; r.hidden = false; applyMode(); render(); });
+    d.classList.toggle('is-dockside', false);
     document.body.append(d);
     ui.dock = d;
 }
 
 function applyMode() {
     const r = ui.root, c = uiCfg();
-    const float = c.mode === 'float';
+    const dock = isDock();
+    const float = c.mode === 'float' || dock || (c.mode === 'dock' && !canDock());
     r.classList.toggle('is-float', float);
     r.classList.toggle('is-full', !float);
+    r.classList.toggle('is-dock', dock);
+    r.classList.toggle('is-dock-left', dock && dockSide() === 'left');
+    setRoom(dock && !r.hidden);
+    if (dock) {
+        Object.assign(r.style, { width: `${dockW()}px`, height: '', left: '', top: '' });
+        r.classList.toggle('is-narrow', true);
+        return;
+    }
     if (float && !isPhone()) {
         const w = Math.max(340, Math.min(window.innerWidth - 20, Number(c.w) || 440));
         const h = Math.max(360, Math.min(window.innerHeight - 20, Number(c.h) || 680));
@@ -108,8 +197,14 @@ export function open({ mode = null, view = null, section = null, person = null }
     if (!app.hasChat()) return toastr.warning('Open a one-on-one chat first.', 'Chronicle');
     if (!ui.root) build();
     const c = uiCfg();
-    if (mode) c.mode = mode;
+    // the tracker asks for the window; a docked column stays a column
+    if (mode && !(mode === 'float' && c.mode === 'dock' && canDock())) {
+        if (mode === 'full' && c.mode !== 'full') c.prevMode = c.mode;   // close returns there
+        else if (mode !== 'full') c.prevMode = null;
+        c.mode = mode;
+    }
     c.minimized = false;
+    c.dockOpen = c.mode === 'dock';
     app.saveCfg();
     if (view) ui.view = view;
     if (section) ui.section = section;
@@ -120,15 +215,25 @@ export function open({ mode = null, view = null, section = null, person = null }
     applyMode();
     render();
 }
-export function close() {
+export function close({ keep = false } = {}) {
+    // closing the full workspace goes back to the column or the window it was opened from
+    const cfg = uiCfg();
+    if (!keep && cfg.mode === 'full' && (cfg.prevMode === 'dock' || cfg.prevMode === 'float') && ui.root && !ui.root.hidden) {
+        Object.assign(cfg, { mode: cfg.prevMode, prevMode: null, dockOpen: cfg.prevMode === 'dock', minimized: false });
+        app.saveCfg(); ui.view = null; applyMode(); render();
+        return;
+    }
     if (ui.root) ui.root.hidden = true;
     if (ui.dock) ui.dock.hidden = true;
+    setRoom(false);
+    if (!keep && uiCfg().dockOpen) { uiCfg().dockOpen = false; app.saveCfg(); }
 }
 function minimize() {
     ui.minimizedAt = Date.now();
     uiCfg().minimized = true;
     app.saveCfg();
     ui.root.hidden = true;
+    setRoom(false);
     ui.dock.hidden = false;
     renderDock();
 }
@@ -145,36 +250,73 @@ export function refresh() {
 /** A new chat: start from the defaults, and close if there's nothing to show. */
 export function chatChanged() {
     Object.assign(ui, { sel: null, person: '', search: '', filter: 'all', castPerson: '' });
-    if (!app.hasChat()) close();
-    else refresh();
+    if (!app.hasChat()) { close({ keep: true }); return; }
+    // the column stays open from chat to chat (and comes back after a reload)
+    const c = uiCfg();
+    if (c.mode === 'dock' && c.dockOpen && !c.minimized && !isOpen()) { open(); return; }
+    refresh();
 }
 
 // ───────────────────────────── shared pieces ─────────────────────────────
 
-const views = () => (isFloat() ? [['now', 'Now', 'fa-bolt'], ['all', 'Everything', 'fa-layer-group'], ['journal', 'Journal', 'fa-book-open'], ['cast', 'Cast', 'fa-users']]
+const views = () => (compact() ? [['now', 'Now', 'fa-bolt'], ['all', 'Everything', 'fa-layer-group'], ['journal', 'Journal', 'fa-book-open'], ['cast', 'Cast', 'fa-users']]
     : [['all', 'Everything', 'fa-layer-group'], ['journal', 'Journal', 'fa-book-open'], ['cast', 'Cast', 'fa-users']]);
 function currentView() {
     const c = uiCfg();
-    let v = ui.view || (isFloat() ? c.floatView : c.view);
-    if (!views().some(([k]) => k === v)) v = isFloat() ? 'now' : 'all';
+    let v = ui.view || (isWin() ? c.floatView : c.view);
+    if (!views().some(([k]) => k === v)) v = compact() ? 'now' : 'all';
     return v;
 }
 function setView(v) {
     ui.view = v;
     const c = uiCfg();
-    if (isFloat()) c.floatView = v; else c.view = v;
+    if (isWin()) c.floatView = v; else c.view = v;
     app.saveCfg();
 }
 
+function dockTop(st) {
+    const busy = app.isBusy(), buffer = app.buf(), waiting = st ? C.pendingIndices(app.info(), st, app.cfg().holdBack, buffer).length : 0;
+    const v = currentView();
+    const status = busy ? `${icon('fa-feather-pointed fa-beat-fade')} ${esc(app.progress() || 'Reading…')}`
+        : !st ? 'Not started in this chat' : `Read ${ago(st.lastRun)} · ${waiting} waiting${buffer ? ` · newest ${buffer} settling` : ''}`;
+    const more = `<details class="chr-more"><summary class="chr-icon-btn" aria-label="More" title="More">${icon('fa-ellipsis')}</summary><div class="chr-menu">
+        <button type="button" data-act="tidy">${icon('fa-broom')} Tidy up</button>
+        <button type="button" data-act="readall">${icon('fa-scroll')} Read whole chat</button>
+        ${app.earlierPending(st) ? `<button type="button" data-act="readearlier">${icon('fa-backward')} Read earlier chapters</button>` : ''}
+        <button type="button" data-act="scene">${icon('fa-scissors')} New scene starts at the last message</button>
+        <button type="button" data-act="preview">${icon('fa-eye')} What the story model sees</button>
+        <button type="button" data-act="importbook">${icon('fa-file-import')} Import milestones from the lorebook</button>
+        <button type="button" data-act="owners">${icon('fa-sitemap')} Who owns what</button>
+        <button type="button" data-act="mode-float">${icon('fa-up-right-from-square')} Pop out into a window</button>
+        <button type="button" data-act="close">${icon('fa-xmark')} Close the column</button>
+    </div></details>`;
+    const side = dockSide();
+    return `<div class="chr-dock-grip" aria-hidden="true" title="Drag to make the column wider or narrower"></div>
+      <header class="chr-top chr-docktop">
+        <div class="chr-dockrow">
+          <span class="chr-kicker"><span class="chr-spark">●</span> Chronicle</span><div class="chr-grow"></div>
+          ${busy ? `<button type="button" class="chr-btn chr-sm" data-act="stop">${icon('fa-stop')}<span>Stop</span></button>`
+            : `<button type="button" class="chr-btn chr-sm chr-primary" data-act="run" title="Read the settled messages now">${icon('fa-book-open-reader')}<span>Read now</span></button>`}
+          <button type="button" class="chr-icon-btn" data-act="mode-full" aria-label="Open the full workspace" title="Open the full workspace">${icon('fa-expand')}</button>
+          ${more}
+          <button type="button" class="chr-icon-btn chr-foldbtn${side === 'left' ? '' : ' is-right'}" data-act="minimize" aria-label="Fold the column" title="Fold the column to a small button (the chat gets the room back)"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"></rect><path d="M5.5 4H9v16H5.5A2.5 2.5 0 0 1 3 17.5v-11A2.5 2.5 0 0 1 5.5 4z" fill="currentColor"></path><path d="M16 9.5l-2.5 2.5 2.5 2.5"></path></svg></button>
+        </div>
+        <div class="chr-dockstatus">${status}${st?.lastError ? ` · <span class="chr-dock-err" title="${esc(st.lastError)}">${icon('fa-triangle-exclamation')} last reading failed</span>` : ''}</div>
+        <div class="chr-docktabs" role="tablist" aria-label="View">${views().map(([k, l]) => `<button type="button" role="tab" aria-selected="${v === k}" class="${v === k ? 'on' : ''}" data-view="${k}">${l}</button>`).join('')}</div>
+      </header>`;
+}
+
 function topBar(st) {
-    const float = isFloat(), busy = app.isBusy(), waiting = st ? C.pendingIndices(app.info(), st, app.cfg().holdBack).length : 0;
+    if (isDock()) return dockTop(st);
+    const float = isWin(), dock = isDock(), busy = app.isBusy(), buffer = app.buf(), waiting = st ? C.pendingIndices(app.info(), st, app.cfg().holdBack, buffer).length : 0;
     const v = currentView();
     const status = busy ? `<span class="chr-pill is-busy">${icon('fa-feather-pointed fa-beat-fade')} ${esc(app.progress() || 'Reading…')}</span>`
         : !st ? '<span class="chr-pill">Not started here</span>'
-            : `<span class="chr-pill" title="When the reading model last read this chat">Read ${ago(st.lastRun)}</span><span class="chr-pill" title="Messages waiting to be read">${waiting} waiting · reads at ${app.cfg().everyN}</span>`;
+            : `<span class="chr-pill" title="When the reading model last read this chat">Read ${ago(st.lastRun)}</span><span class="chr-pill" title="Messages waiting to be read${buffer ? `. The newest ${buffer} messages settle first and aren't counted yet.` : ''}">${waiting} waiting · reads at ${app.cfg().everyN}${buffer ? ` · newest ${buffer} settling` : ''}</span>`;
     const err = st?.lastError ? `<span class="chr-pill is-warn" title="${esc(st.lastError)}">${icon('fa-triangle-exclamation')} Last reading failed</span>` : '';
     const more = `<details class="chr-more"><summary class="chr-icon-btn" aria-label="More" title="More">${icon('fa-ellipsis')}</summary><div class="chr-menu">
         ${float ? `<button type="button" data-act="tidy">${icon('fa-broom')} Tidy up</button><button type="button" data-act="mode-full">${icon('fa-expand')} Full screen</button>` : ''}
+        ${dock ? `<button type="button" data-act="mode-float">${icon('fa-up-right-from-square')} Pop out into a window</button>` : canDock() ? `<button type="button" data-act="mode-dock">${icon('fa-table-columns')} Keep it as a column beside the chat</button>` : ''}
         <button type="button" data-act="readall">${icon('fa-scroll')} Read whole chat</button>
         ${app.earlierPending(st) ? `<button type="button" data-act="readearlier">${icon('fa-backward')} Read earlier chapters</button>` : ''}
         <button type="button" data-act="scene">${icon('fa-scissors')} New scene starts at the last message</button>
@@ -182,8 +324,8 @@ function topBar(st) {
         <button type="button" data-act="importbook">${icon('fa-file-import')} Import milestones from the lorebook</button>
         <button type="button" data-act="owners">${icon('fa-sitemap')} Who owns what</button>
     </div></details>`;
-    return `<header class="chr-top" ${float ? 'title="Drag to move"' : ''}>
-        ${float ? `<span class="chr-grip">${icon('fa-grip-vertical')}</span>` : ''}
+    return `${dock ? '<div class="chr-dock-grip" aria-hidden="true" title="Drag to make the column wider or narrower"></div>' : ''}<header class="chr-top" ${float && !dock ? 'title="Drag to move"' : ''}>
+        ${float && !dock ? `<span class="chr-grip">${icon('fa-grip-vertical')}</span>` : ''}
         <div class="chr-brand"><span class="chr-kicker"><span class="chr-spark">●</span><span class="chr-kicker-word"> Chronicle</span></span><span class="chr-title">${esc(app.chatTitle())}</span></div>
         <div class="chr-status">${status}${err}</div>
         <div class="chr-switch" role="tablist" aria-label="View">${views().map(([k, l, ic]) => `<button type="button" role="tab" aria-selected="${v === k}" class="${v === k ? 'on' : ''}" data-view="${k}" title="${l}">${icon(ic)}<span>${l}</span></button>`).join('')}</div>
@@ -193,7 +335,7 @@ function topBar(st) {
            ${float ? '' : `<button type="button" class="chr-btn" data-act="tidy" title="Merge duplicates, drop trivia, shorten long entries (nothing is deleted)">${icon('fa-broom')}<span>Tidy up</span></button>`}`}
         ${more}
         ${float ? '' : `<button type="button" class="chr-icon-btn" data-act="mode-float" aria-label="Pop out into a window" title="Pop out into a window beside the chat">${icon('fa-up-right-from-square')}</button>`}
-        ${float ? `<button type="button" class="chr-icon-btn" data-act="minimize" aria-label="Minimize" title="Shrink to a small button">${icon('fa-minus')}</button>` : ''}
+        ${float ? `<button type="button" class="chr-icon-btn" data-act="minimize" aria-label="${dock ? 'Fold the column' : 'Minimize'}" title="${dock ? 'Fold the column to a small button (the chat gets the room back)' : 'Shrink to a small button'}">${icon(dock ? (dockSide() === 'left' ? 'fa-chevron-left' : 'fa-chevron-right') : 'fa-minus')}</button>` : ''}
         <button type="button" class="chr-icon-btn" data-act="close" aria-label="Close" title="Close">${icon('fa-xmark')}</button>
     </header>`;
 }
@@ -223,10 +365,19 @@ function render() {
         return;
     }
     const v = currentView();
-    const scroll = r.querySelector('.chr-scroll')?.scrollTop || 0;
+    const scroll = r.querySelector('.chr-body .chr-scroll')?.scrollTop || 0;
     const body = v === 'now' ? nowView(st) : v === 'journal' ? journalView(st) : v === 'cast' ? castView(st) : everythingView(st);
-    r.innerHTML = `${topBar(st)}<div class="chr-body chr-v-${v}">${body}</div>`;
-    const sc = r.querySelector('.chr-scroll');
+    // on a phone the editor opens as a sheet over whatever view you're in
+    const sheet = isPhone() && st.memories.some((x) => x.id === ui.sel) ? `<aside class="chr-side chr-sheet">${sidePane(st)}</aside>` : '';
+    r.innerHTML = `${topBar(st)}<div class="chr-body chr-v-${v}">${body}</div>${sheet}`;
+    const db = r.querySelector('[data-dockbody]');
+    if (db) {
+        Object.assign(dockCol, { body: db, foot: r.querySelector('[data-dockfoot]'), now: '' });
+        db.classList.add('chr-colpart'); dockCol.foot.classList.add('chr-colpart', 'chr-colfoot');
+        bindColumn(db, dockCol); bindColumn(dockCol.foot, dockCol);
+        renderColumn(dockCol);
+    }
+    const sc = r.querySelector('.chr-body .chr-scroll');
     if (sc && ui.lastView === v) sc.scrollTop = scroll;
     ui.lastView = v;
 }
@@ -236,9 +387,12 @@ function render() {
 /** Names of places and objects (a place's "about" is the place; an object's keys usually name it). */
 function thingNames(st) {
     const out = new Set();
+    // anyone a person or relationship memory is about is a person, even when a place memory names them too
+    const c = app.ctx(), people = new Set([c.name1, String(c.name2 || '').split(/\s+/)[0]].filter(Boolean).map((n) => n.toLowerCase()));
+    for (const m of C.activeMemories(st)) if (m.type === 'person' || m.type === 'relationship') for (const a of m.about || []) people.add(a.toLowerCase());
     for (const m of C.activeMemories(st)) {
-        if (m.type === 'place') for (const a of m.about || []) out.add(a.toLowerCase());
-        if (m.type === 'place' || m.type === 'object') for (const k of (m.keys || []).slice(0, 1)) out.add(k.toLowerCase());
+        if (m.type === 'place' || m.type === 'group') for (const a of m.about || []) if (!people.has(a.toLowerCase())) out.add(a.toLowerCase());
+        if (m.type === 'place' || m.type === 'object' || m.type === 'group') for (const k of (m.keys || []).slice(0, 1)) out.add(k.toLowerCase());
     }
     return out;
 }
@@ -249,7 +403,7 @@ function peopleOf(st) {
     return [...n.entries()].sort((a, b) => b[1] - a[1]);
 }
 /** What to call a memory in a chip: a person, place or object by its name, anything else by its words. */
-const thingLabel = (m) => (m.type === 'person' ? m.about?.[0] : (m.type === 'place' || m.type === 'object') ? (m.keys?.[0] || m.about?.[0]) : null);
+const thingLabel = (m) => (m.type === 'person' ? m.about?.[0] : m.type === 'group' ? (m.about?.[0] || m.keys?.[0]) : (m.type === 'place' || m.type === 'object') ? (m.keys?.[0] || m.about?.[0]) : null);
 const sortedOpen = (st) => st.threads.filter((t) => t.status === 'open').sort((a, b) => (C.whenAt(a, 'due', 'dueAt') ?? Infinity) - (C.whenAt(b, 'due', 'dueAt') ?? Infinity));
 /** What changed in the last `minutes` of real time: new and updated memories, threads, events. Newest first. */
 function recentChanges(st, minutes = 30) {
@@ -275,7 +429,7 @@ function memCard(m, { compact = false } = {}) {
 // ───────────────────────────── Everything ─────────────────────────────
 
 function everythingView(st) {
-    const float = isFloat(), narrow = float && ui.root.classList.contains('is-narrow');
+    const float = compact(), narrow = isPhone() || (isWin() && ui.root.classList.contains('is-narrow'));
     const act = C.activeMemories(st);
     const sections = [['memories', 'Memories', 'fa-brain', act.length], ['threads', 'Threads', 'fa-route', st.threads.filter((t) => t.status === 'open').length], ['timeline', 'Timeline', 'fa-timeline', C.visibleTimeline(st).length], ['scenes', 'Scenes', 'fa-clapperboard', st.scenes.length], ['owners', 'Who owns what', 'fa-sitemap', '']];
     const main = ui.section === 'threads' ? threadsList(st) : ui.section === 'timeline' ? timelineList(st) : ui.section === 'scenes' ? scenesList(st) : ui.section === 'owners' ? ownersTable() : memoriesList(st);
@@ -347,6 +501,7 @@ function timelineList(st) {
     </div>`).join('');
     return `<div class="chr-head-row"><h2>Timeline</h2><span class="chr-muted">Turning points by in-story date, newest first.${app.cfg().trackerTimeline ? " Tracker's Milestones field reads and adds to this." : ''}</span><div class="chr-grow"></div>
             ${hiddenN ? `<button type="button" class="chr-btn" data-act="showhidden">${ui.showHidden ? 'Hide' : 'Show'} ${hiddenN} hidden</button>` : ''}
+            ${hiddenN ? `<button type="button" class="chr-btn" data-act="unhideall" title="Put every hidden entry back on the timeline (Tidy can merge them again, more gently now)">${icon('fa-eye')}<span>Bring all back</span></button>` : ''}
             <button type="button" class="chr-btn" data-act="adde">${icon('fa-plus')}<span>Event</span></button></div>
         <div class="chr-list">${rows || '<div class="chr-empty-sm">No events yet.</div>'}</div>`;
 }
@@ -412,7 +567,7 @@ function dayLabel(key, when, nowKey) {
 }
 
 function journalView(st) {
-    const now = app.storyNow(), nowKey = dayKey(now), float = isFloat();
+    const now = app.storyNow(), nowKey = dayKey(now), float = isWin();
     const open = sortedOpen(st);
     const pend = open.slice(0, float ? 3 : 4).map((t) => {
         const r = t.due ? relWords(C.whenAt(t, 'due', 'dueAt')) : '';
@@ -464,11 +619,11 @@ function journalView(st) {
         }
     }
     if (!entries.length) html += '<div class="chr-empty-sm">No scenes or turning points yet. They appear as the story is read.</div>';
-    const index = float ? '' : `<aside class="chr-index chr-scroll">${['person', 'place', 'object'].map((type) => {
+    const index = float ? '' : `<aside class="chr-index chr-scroll">${['person', 'group', 'place', 'object'].map((type) => {
         const items = C.activeMemories(st).filter((m) => m.type === type).slice(-10).reverse();
         if (!items.length) return '';
-        return `<div class="chr-index-group"><span class="chr-section">${{ person: 'People', place: 'Places', object: 'Objects' }[type]}</span>${items.map((m) => `<button type="button" class="chr-index-item" data-mem="${m.id}" style="--tone: ${TONE(type)}"><span class="chr-dot"></span><b>${esc(chipLabel(m))}</b><span class="chr-faint">${esc(C.current(m))}</span></button>`).join('')}</div>`;
-    }).join('') || '<span class="chr-faint chr-small">People, places and objects appear here as they are recorded.</span>'}</aside>`;
+        return `<div class="chr-index-group"><span class="chr-section">${{ person: 'People', group: 'Organizations', place: 'Places', object: 'Objects' }[type]}</span>${items.map((m) => `<button type="button" class="chr-index-item" data-mem="${m.id}" style="--tone: ${TONE(type)}"><span class="chr-dot"></span><b>${esc(chipLabel(m))}</b><span class="chr-faint">${esc(C.current(m))}</span></button>`).join('')}</div>`;
+    }).join('') || '<span class="chr-faint chr-small">People, organizations, places and objects appear here as they are recorded.</span>'}</aside>`;
     return `${float ? '' : `<div class="chr-journal-head"><h2>${esc(dayLabel(nowKey, now, nowKey).sub || 'Journal')}</h2><span class="chr-muted">${esc(clock(now))}${nowPlace ? ` · ${esc(nowPlace)}` : ''}</span></div>`}
         ${open.length ? `<div class="chr-pending"><span class="chr-pending-label">Pending</span>${pend}${open.length > (float ? 3 : 4) ? `<button type="button" class="chr-pend chr-pend-more" data-section="threads">+${open.length - (float ? 3 : 4)} more</button>` : ''}</div>` : ''}
         <div class="chr-journal"><div class="chr-scroll chr-pad"><div class="chr-journal-col">${html}</div></div>${index}</div>`;
@@ -478,15 +633,15 @@ const chipLabel = (m) => { const n = thingLabel(m); if (n) return n; const t = C
 // ───────────────────────────── Cast ─────────────────────────────
 
 function castView(st) {
-    const float = isFloat();
+    const float = isWin();
     const act = C.activeMemories(st);
     const rels = act.filter((m) => m.type === 'relationship' && (m.about || []).length >= 2);
-    const people = peopleOf(st).map(([n]) => n).filter((n) => act.some((m) => m.type !== 'place' && m.type !== 'object' && (m.about || []).includes(n)));
+    const people = peopleOf(st).map(([n]) => n).filter((n) => act.some((m) => m.type !== 'place' && m.type !== 'object' && m.type !== 'group' && (m.about || []).includes(n)));
     const bonds = rels.map((m) => `<button type="button" class="chr-bond" data-mem="${m.id}"><span class="chr-pair"><span class="chr-avatar" style="background: ${personColor(m.about[0])}">${esc(initial(m.about[0]))}</span><span class="chr-avatar" style="background: ${personColor(m.about[1])}">${esc(initial(m.about[1]))}</span></span><span class="chr-bond-text"><b>${esc(m.about.join(' & '))}</b><span>${esc(C.current(m))}</span></span></button>`).join('');
     const group = (label, type, items) => (items.length ? `<span class="chr-col-label" style="--tone: ${TONE(type)}">${label}</span>${items.slice(0, 4).map((m) => `<div class="chr-tile" draggable="true" data-drag="${m.id}" data-mem="${m.id}" style="--tone: ${TONE(type)}">${esc(C.current(m))}<span class="chr-meta">${m.when ? `${esc(shortDate(m.when))}${rel(C.whenAt(m))}` : ''}</span></div>`).join('')}${items.length > 4 ? `<button type="button" class="chr-link" data-person-type="${type}">+${items.length - 4} more</button>` : ''}` : '');
     const column = (name) => {
         const mine = act.filter((m) => (m.about || []).includes(name) && m.type !== 'relationship');
-        const small = mine.filter((m) => m.type === 'object' || m.type === 'place').map((m) => chipLabel(m));
+        const small = mine.filter((m) => m.type === 'object' || m.type === 'place' || m.type === 'group').map((m) => chipLabel(m));
         return `<section class="chr-col" data-drop="${esc(name)}">
             <div class="chr-col-head"><span class="chr-avatar chr-lg" style="background: ${personColor(name)}">${esc(initial(name))}</span><button type="button" class="chr-col-name" data-person="${esc(name)}">${esc(name)}</button><div class="chr-grow"></div><small class="chr-faint">${mine.length}</small></div>
             ${group('Promises', 'promise', mine.filter((m) => m.type === 'promise'))}
@@ -497,15 +652,15 @@ function castView(st) {
         </section>`;
     };
     const world = () => {
-        const items = act.filter((m) => m.type === 'place' || m.type === 'object');
+        const items = act.filter((m) => m.type === 'place' || m.type === 'object' || m.type === 'group');
         if (!items.length) return '';
         return `<section class="chr-col is-world"><div class="chr-col-head"><span class="chr-avatar chr-lg" style="background: var(--chr-t-place)">${icon('fa-earth-americas')}</span><span class="chr-col-name">World</span><div class="chr-grow"></div><small class="chr-faint">${items.length}</small></div>
-            ${group('Places', 'place', items.filter((m) => m.type === 'place'))}${group('Objects', 'object', items.filter((m) => m.type === 'object'))}</section>`;
+            ${group('Organizations', 'group', items.filter((m) => m.type === 'group'))}${group('Places', 'place', items.filter((m) => m.type === 'place'))}${group('Objects', 'object', items.filter((m) => m.type === 'object'))}</section>`;
     };
     if (float) {
         const who = ui.castPerson && people.includes(ui.castPerson) ? ui.castPerson : people[0];
         return `${bonds ? `<div class="chr-bonds is-stack">${bonds}</div>` : ''}
-            <div class="chr-subnav chr-scroll-x">${people.slice(0, 12).map((n) => `<button type="button" class="${n === who ? 'on' : ''}" data-cast="${esc(n)}"><span class="chr-avatar" style="background: ${personColor(n)}">${esc(initial(n))}</span><span>${esc(n)}</span></button>`).join('')}${act.some((m) => m.type === 'place' || m.type === 'object') ? `<button type="button" class="${ui.castPerson === '__world' ? 'on' : ''}" data-cast="__world">${icon('fa-earth-americas')}<span>World</span></button>` : ''}</div>
+            <div class="chr-subnav chr-scroll-x">${people.slice(0, 12).map((n) => `<button type="button" class="${n === who ? 'on' : ''}" data-cast="${esc(n)}"><span class="chr-avatar" style="background: ${personColor(n)}">${esc(initial(n))}</span><span>${esc(n)}</span></button>`).join('')}${act.some((m) => m.type === 'place' || m.type === 'object' || m.type === 'group') ? `<button type="button" class="${ui.castPerson === '__world' ? 'on' : ''}" data-cast="__world">${icon('fa-earth-americas')}<span>World</span></button>` : ''}</div>
             <div class="chr-scroll chr-pad">${ui.castPerson === '__world' ? world() : who ? column(who) : '<div class="chr-empty-sm">No people recorded yet.</div>'}</div>`;
     }
     return `${bonds ? `<div class="chr-bonds">${bonds}</div>` : ''}
@@ -516,6 +671,7 @@ function castView(st) {
 // ───────────────────────────── Now (window) ─────────────────────────────
 
 function nowView(st) {
+    if (isDock()) return '<div class="chr-scroll chr-docknow" data-dockbody></div><footer class="chr-foot chr-dockfoot" data-dockfoot></footer>';
     const now = app.storyNow();
     const open = sortedOpen(st).slice(0, 4);
     const fresh = recentChanges(st, 60).slice(0, 6);
@@ -567,6 +723,33 @@ async function memoryForm(m = null) {
     await p.show();
     return out;
 }
+
+/**
+ * 1.8: one window for a thread, an event or a scene (as for memories), in place of a popup per field.
+ * fields: [{ id, label, value, rows }] (rows 1 = one line). Returns { id: value } or null when cancelled.
+ */
+async function formPopup(title, fields, { need = null, ok = 'Save' } = {}) {
+    const c = app.ctx();
+    const html = `<div class="chr-form"><h3 class="chr-form-title">${esc(title)}</h3>${fields.map((f) => `<label>${esc(f.label)}${f.rows > 1
+        ? `<textarea class="text_pole" data-f="${f.id}" rows="${f.rows}">${esc(f.value || '')}</textarea>`
+        : `<input class="text_pole" data-f="${f.id}" value="${esc(f.value || '')}" placeholder="${esc(f.hint || '')}">`}${f.note ? `<small class="chr-faint">${esc(f.note)}</small>` : ''}</label>`).join('')}</div>`;
+    let out = null;
+    const p = new c.Popup(html, c.POPUP_TYPE.CONFIRM, '', {
+        okButton: ok, cancelButton: 'Cancel',
+        onClosing: (pp) => {
+            if (pp.result !== c.POPUP_RESULT.AFFIRMATIVE) return true;
+            const v = {};
+            for (const f of fields) v[f.id] = String(pp.dlg.querySelector(`[data-f="${f.id}"]`)?.value ?? '').trim();
+            if (need && !v[need]) { toastr.warning(`${fields.find((f) => f.id === need)?.label || 'That'} can't be empty.`, 'Chronicle'); return false; }
+            out = v;
+            return true;
+        },
+    });
+    await p.show();
+    return out;
+}
+const dueFields = (due) => ({ id: 'due', label: 'When is it due?', value: due || '', hint: 'Sunday, December 15, 2024, 10:00 PM', note: 'In-story date and time, the way the tracker writes it. Leave it empty for none.' });
+const dueAtOf = (due) => { const w = C.storyMinutes(due); const off = (app.info().filter((x) => x.time).pop()?.off) || 0; return w == null ? null : w + off; };
 
 const done = () => { app.save(); app.changed(); };
 const split = (v) => String(v || '').split(',').map((x) => x.trim()).filter(Boolean);
@@ -628,7 +811,8 @@ async function onClick(e) {
     if ((el = q('[data-cast]'))) { ui.castPerson = el.dataset.cast; render(); return; }
     if ((el = q('[data-mem]'))) {
         ui.sel = el.dataset.mem;
-        if (isFloat()) { const m = st?.memories.find((x) => x.id === ui.sel); if (m) await editMemoryPopup(m); return; }
+        if (isPhone()) { render(); return; }
+        if (isWin()) { const m = st?.memories.find((x) => x.id === ui.sel); if (m) await editMemoryPopup(m); return; }
         if (currentView() !== 'all') { setView('all'); ui.section = 'memories'; const m = st?.memories.find((x) => x.id === ui.sel); if (m?.retired) ui.filter = 'retired'; }
         render();
         return;
@@ -682,14 +866,19 @@ async function threadOp(st, id, op) {
             const res = await textPopup('How did it resolve?', '', 3);
             if (res == null) return;
             Object.assign(th, { status: 'closed', resolution: res, closed: app.storyNow(), closeK: null });
-        } else Object.assign(th, { status: 'open', resolution: '', closed: '', closeK: null });
+        } else Object.assign(th, { status: 'open', resolution: '', closed: '', closeK: null, lapsed: false });
     } else if (op === 'edit') {
-        const title = await textPopup('Thread name', th.title, 1); if (title == null) return;
-        const text = await textPopup("What's pending", C.current(th), 4); if (text == null) return;
-        const due = await textPopup('When is it due? (in-story date and time, like the tracker writes it; leave empty for none)', th.due || '', 1); if (due == null) return;
-        th.title = title || th.title;
-        if (due !== th.due) { th.due = due; const w = C.storyMinutes(due); const off = (app.info().filter((x) => x.time).pop()?.off) || 0; th.dueAt = w == null ? null : w + off; }
-        if (text && text !== C.current(th)) th.v.push({ text, k: null });
+        const f = await formPopup('Thread', [
+            { id: 'title', label: 'Name', value: th.title },
+            { id: 'text', label: th.status === 'open' ? "What's pending" : 'What it was', value: C.current(th), rows: 4 },
+            dueFields(th.due),
+            ...(th.status === 'closed' ? [{ id: 'res', label: 'How it resolved', value: th.resolution || '', rows: 2 }] : []),
+        ], { need: 'title' });
+        if (!f) return;
+        th.title = f.title || th.title;
+        if (f.due !== (th.due || '')) { th.due = f.due; th.dueAt = f.due ? dueAtOf(f.due) : null; }
+        if (f.text && f.text !== C.current(th)) th.v.push({ text: f.text, k: null });
+        if (th.status === 'closed' && f.res != null) th.resolution = f.res;
     }
     th.updated = Date.now();
     done();
@@ -701,9 +890,13 @@ async function eventOp(st, id, op) {
     if (op === 'del') { if (!(await app.ctx().Popup.show.confirm('Delete this event?', 'It will be gone for good. (Hide keeps it out of the prompt but lets you show it again.)'))) return; st.timeline.splice(st.timeline.indexOf(ev), 1); }
     else if (op === 'hide') ev.hidden = !ev.hidden;
     else if (op === 'edit') {
-        const w = await textPopup('When (in-story date and time)', ev.when, 1); if (w == null) return;
-        const tx = await textPopup('What happened', ev.event, 3); if (tx == null) return;
-        Object.assign(ev, { when: w, event: tx || ev.event, k: null });
+        const f = await formPopup('Timeline event', [
+            { id: 'event', label: 'What happened', value: ev.event, rows: 3 },
+            { id: 'when', label: 'When', value: ev.when, hint: 'Sunday, December 15, 2024, 9:24 PM', note: 'In-story date and time.' },
+        ], { need: 'event' });
+        if (!f) return;
+        if (f.when !== ev.when) { ev.when = f.when; const w = C.storyMinutes(f.when); ev.at = w == null ? null : w + ((app.info().filter((x) => x.time).pop()?.off) || 0); }
+        Object.assign(ev, { event: f.event, k: null });
         st.timeline = C.sortTimeline(st.timeline);
     }
     done();
@@ -713,7 +906,15 @@ async function sceneOp(st, id, op) {
     const s = st?.scenes.find((x) => x.id === id);
     if (!s) return;
     if (op === 'del') { if (!(await app.ctx().Popup.show.confirm('Delete this scene history?', 'It will be written again once the scene is read.'))) return; st.scenes.splice(st.scenes.indexOf(s), 1); }
-    else if (op === 'edit') { const tx = await textPopup(`Scene: ${s.title}`, s.text, 6); if (tx == null) return; s.text = tx; s.settled = true; }
+    else if (op === 'edit') {
+        const f = await formPopup('Scene history', [
+            { id: 'title', label: 'Title', value: s.title },
+            { id: 'where', label: 'Where', value: s.where || '' },
+            { id: 'text', label: 'What happened', value: s.text, rows: 7 },
+        ], { need: 'text' });
+        if (!f) return;
+        Object.assign(s, { title: f.title || s.title, where: f.where, text: f.text, settled: true });
+    }
     done();
 }
 
@@ -721,10 +922,16 @@ async function act(a, st) {
     const c = app.ctx();
     if (a === 'close') return close();
     if (a === 'minimize') return minimize();
-    if (a === 'mode-float' || a === 'mode-full') { uiCfg().mode = a === 'mode-float' ? 'float' : 'full'; ui.view = null; app.saveCfg(); applyMode(); render(); return; }
+    if (a === 'mode-float' || a === 'mode-full' || a === 'mode-dock') { const c = uiCfg(); c.prevMode = a === 'mode-full' && c.mode !== 'full' ? c.mode : null; c.mode = a.slice(5); c.dockOpen = c.mode === 'dock'; ui.view = null; app.saveCfg(); applyMode(); render(); return; }
     if (a === 'unselect') { ui.sel = null; render(); return; }
     if (a === 'morepeople') { ui.morePeople = !ui.morePeople; render(); return; }
     if (a === 'showhidden') { ui.showHidden = !ui.showHidden; render(); return; }
+    if (a === 'unhideall') {
+        const n = st ? st.timeline.filter((e) => e.hidden).length : 0;
+        if (!n || !(await app.ctx().Popup.show.confirm(`Bring back ${n} hidden timeline entries?`, 'They go back on the timeline and into the story block. Tidy can merge the duplicates again.'))) return;
+        for (const e of st.timeline) if (e.hidden) { e.hidden = false; delete e.tidied; }
+        done(); return;
+    }
     if (a === 'owners') { setView('all'); ui.section = 'owners'; render(); return; }
     if (a === 'run') return app.run();
     if (a === 'stop') return app.stop();
@@ -755,17 +962,16 @@ async function act(a, st) {
         ui.sel = m.id;
         done();
     } else if (a === 'addt') {
-        const title = await textPopup('Thread name', '', 1); if (!title) return;
-        const text = await textPopup("What's pending", '', 4); if (text == null) return;
-        const due = await textPopup('When is it due? (in-story date and time, like the tracker writes it; leave empty for none)', '', 1); if (due == null) return;
+        const f = await formPopup('New thread', [{ id: 'title', label: 'Name', value: '' }, { id: 'text', label: "What's pending", value: '', rows: 4 }, dueFields('')], { need: 'title', ok: 'Add' });
+        if (!f) return;
         const s2 = app.getState();
-        const dw = C.storyMinutes(due), doff = (app.info().filter((x) => x.time).pop()?.off) || 0;
-        s2.threads.push({ id: `t${s2.nextId.t++}`, title, status: 'open', opened: app.storyNow(), due, dueAt: dw == null ? null : dw + doff, v: [{ text: text || title, k: null }], created: Date.now(), updated: Date.now() });
+        s2.threads.push({ id: `t${s2.nextId.t++}`, title: f.title, status: 'open', opened: app.storyNow(), due: f.due, dueAt: f.due ? dueAtOf(f.due) : null, v: [{ text: f.text || f.title, k: null }], created: Date.now(), updated: Date.now() });
         done();
     } else if (a === 'adde') {
-        const w = await textPopup('When (in-story date and time)', app.storyNow(), 1); if (w == null) return;
-        const ev = await textPopup('What happened', '', 3); if (!ev) return;
-        C.addEvent(app.getState(), { event: ev, when: w, origin: 'manual', k: null, at: w === app.storyNow() ? app.storyNowAt() : null });
+        const now = app.storyNow();
+        const f = await formPopup('New timeline event', [{ id: 'event', label: 'What happened', value: '', rows: 3 }, { id: 'when', label: 'When', value: now, note: 'In-story date and time.' }], { need: 'event', ok: 'Add' });
+        if (!f) return;
+        C.addEvent(app.getState(), { event: f.event, when: f.when, origin: 'manual', k: null, at: f.when === now ? app.storyNowAt() : null });
         done();
     }
 }
@@ -805,9 +1011,12 @@ document.addEventListener('drop', (e) => {
 // coming up, what's in play for the next reply, what was just recorded, the timeline, and a quick-add bar.
 
 const col = { body: null, foot: null, now: '', edit: null };
+// 1.6.2: the same sections in Chronicle's own column beside the chat (with the recalled details as chips)
+const dockCol = { body: null, foot: null, now: '', edit: null, dock: true };
+const dockOpen = () => { const c = uiCfg(); c.dockSec = Object.assign({ up: true, play: true, fresh: true, recall: true, line: true }, c.dockSec); return c.dockSec; };
 const colOpen = () => { const c = uiCfg(); c.col = Object.assign({ up: true, play: true, fresh: false, line: false }, c.col); return c.col; };
-const colNowAt = () => { const n = col.now ? app.clockOf(col.now) : null; return n ?? app.storyNowAt(); };
-const colRel = (w) => { const now = colNowAt(); return now == null || w == null ? '' : C.relativeTime(w, now); };
+const colNowAt = (c = col) => { const n = c.now ? app.clockOf(c.now) : null; return n ?? app.storyNowAt(); };
+const colRel = (w, c = col) => { const now = colNowAt(c); return now == null || w == null ? '' : C.relativeTime(w, now); };
 
 /** Draws Chronicle's part of the column into `body` (sections) and `foot` (quick add). True when drawn. */
 export function mountColumn({ body = null, foot = null, now = '' } = {}) {
@@ -827,30 +1036,31 @@ function refreshColumn() {
     renderColumn();
 }
 
-function renderColumn() {
+function renderColumn(c = col) {
     const st = app.hasChat() ? app.getState() : null;
     if (!st) {
-        col.body.innerHTML = `<div class="chr-col-empty"><span>${icon('fa-book-open')} Chronicle isn't keeping this chat yet.</span><button type="button" class="chr-btn chr-sm" data-col="start">${icon('fa-play')}<span>Start</span></button></div>`;
-        if (col.foot) { col.foot.innerHTML = ''; col.foot.hidden = true; }
+        c.body.innerHTML = `<div class="chr-col-empty"><span>${icon('fa-book-open')} Chronicle isn't keeping this chat yet.</span><button type="button" class="chr-btn chr-sm" data-col="start">${icon('fa-play')}<span>Start</span></button></div>`;
+        if (c.foot) { c.foot.innerHTML = ''; c.foot.hidden = true; }
         return;
     }
-    const open = colOpen();
+    const open = c.dock ? dockOpen() : colOpen();
     const sec = (key, title, hint, inner) => `<section class="chr-colsec${open[key] ? ' is-open' : ''}">
         <button type="button" class="chr-colsec-head" data-col="fold" data-key="${key}" aria-expanded="${!!open[key]}"><span class="chr-colsec-title">${title}</span><span class="chr-colsec-hint">${hint}</span><span class="chr-grow"></span>${icon('fa-chevron-down')}</button>
         ${open[key] ? `<div class="chr-colsec-body">${inner}</div>` : ''}</section>`;
     // coming up
     const threads = sortedOpen(st);
-    const up = threads.slice(0, 6).map((t) => {
-        const r = t.due ? colRel(C.whenAt(t, 'due', 'dueAt')) : '';
+    const upMax = c.dock ? 4 : 6;
+    const up = threads.slice(0, upMax).map((t) => {
+        const r = t.due ? colRel(C.whenAt(t, 'due', 'dueAt'), c) : '';
         const soon = r && (r === 'any minute now' || r === 'tomorrow' || /minute|hour/.test(r));
         const late = r.endsWith(' ago');
-        return `<div class="chr-colrow"><span class="chr-colrow-lead ${late ? 'is-late' : soon ? 'is-soon' : ''}">${t.due ? esc(late ? `was due ${r}` : r || shortDate(t.due)) : 'Open'}</span><span class="chr-colrow-text" title="${esc(C.current(t))}">${esc(t.title)}</span><button type="button" class="chr-icon-btn chr-sm" data-col="thread" data-id="${t.id}" aria-label="Mark resolved: ${esc(t.title)}" title="Mark resolved">${icon('fa-check')}</button></div>`;
-    }).join('') + (threads.length > 6 ? `<button type="button" class="chr-link chr-colmore" data-col="open" data-section="threads">${threads.length - 6} more in Chronicle</button>` : '');
+        return `<div class="chr-colrow"><span class="chr-colrow-lead ${late ? 'is-late' : soon ? 'is-soon' : ''}">${t.due ? esc(late ? `was due ${r}` : r || shortDate(t.due)) : 'Open'}</span><span class="chr-colrow-text" title="${esc(C.current(t))}">${esc(t.title)}${c.dock && C.current(t) && C.current(t) !== t.title ? `<span class="chr-colrow-note">${esc(C.current(t))}</span>` : ''}</span><button type="button" class="chr-icon-btn chr-sm" data-col="thread" data-id="${t.id}" aria-label="Mark resolved: ${esc(t.title)}" title="Mark resolved">${icon('fa-check')}</button></div>`;
+    }).join('') + (threads.length > upMax ? `<button type="button" class="chr-link chr-colmore" data-col="open" data-section="threads">${threads.length - upMax} more in Chronicle</button>` : '');
     // in play: pinned first, then what the last messages bring back
     const pinned = C.activeMemories(st).filter((m) => m.pin);
     const recalled = C.recallFor(st, app.recentText(), app.cfg().recallMax).filter((m) => !m.pin);
-    const play = [...pinned, ...recalled].slice(0, 10).map((m) => {
-        const editing = col.edit === m.id;
+    const play = (c.dock ? pinned : [...pinned, ...recalled]).slice(0, 10).map((m) => {
+        const editing = c.edit === m.id;
         return `<div class="chr-colmem${editing ? ' is-editing' : ''}" style="--tone: ${TONE(m.type)}">
             <div class="chr-colmem-meta"><span class="chr-dot"></span><b>${C.TYPE_LABEL[m.type]}</b>${(m.about || []).length ? `<span>${esc(m.about.join(', '))}</span>` : ''}<span class="chr-grow"></span>
               <button type="button" class="chr-link" data-col="${editing ? 'edit-cancel' : 'edit'}" data-id="${m.id}">${editing ? 'Cancel' : 'Edit'}</button>
@@ -865,27 +1075,35 @@ function renderColumn() {
         return `<div class="chr-colrow"><span class="chr-colrow-lead" style="color: var(--chr-t-event)">Timeline</span><span class="chr-colrow-text">${esc(x.e.event)}</span></div>`;
     });
     // the timeline, newest first, up to the tracker being shown
-    const nowAt = colNowAt();
+    const nowAt = colNowAt(c);
     const tl = C.visibleTimeline(st).map((e) => ({ e, at: C.whenAt(e) })).filter((x) => nowAt == null || x.at == null || x.at <= nowAt + 1).sort((a, b) => (b.at ?? -Infinity) - (a.at ?? -Infinity));
-    const line = tl.slice(0, 8).map(({ e, at }) => `<div class="chr-colrow"><span class="chr-colrow-lead" title="${esc(e.when || '')}">${esc(colRel(at) || clock(e.when) || shortDate(e.when) || '—')}</span><span class="chr-colrow-text">${esc(e.event)}</span><span class="chr-colrow-when">${esc(clock(e.when))}</span></div>`).join('')
+    const line = tl.slice(0, 8).map(({ e, at }) => `<div class="chr-colrow"><span class="chr-colrow-lead" title="${esc(e.when || '')}">${esc(colRel(at, c) || clock(e.when) || shortDate(e.when) || '—')}</span><span class="chr-colrow-text">${esc(e.event)}</span><span class="chr-colrow-when">${esc(clock(e.when))}</span></div>`).join('')
         + (tl.length > 8 ? `<button type="button" class="chr-link chr-colmore" data-col="open" data-section="timeline">All ${tl.length} in Chronicle</button>` : '');
     const busy = app.isBusy() ? `<div class="chr-colbusy">${icon('fa-feather-pointed fa-beat-fade')} ${esc(app.progress() || 'Reading…')}</div>` : '';
-    col.body.innerHTML = busy
+    const chips = recalled.map((m) => `<button type="button" class="chr-chip is-mini" style="--tone: ${TONE(m.type)}" data-mem="${m.id}" title="${esc(C.current(m))}"><span class="chr-dot"></span>${esc(chipLabel(m))}</button>`).join('');
+    if (c.dock) {
+        c.body.innerHTML = busy
+            + sec('up', 'Coming up', threads.length ? String(threads.length) : 'nothing pending', up || '<div class="chr-faint chr-small">No open threads.</div>')
+            + sec('play', 'In play', pinned.length ? 'pinned, always in the prompt' : 'pin a memory to keep it here', play || '<div class="chr-faint chr-small">Nothing pinned. Pin a memory to keep it in every reply.</div>')
+            + sec('fresh', 'Just recorded', fresh.length ? `${fresh.length} in the last hour` : 'nothing new', fresh.join('') || '<div class="chr-faint chr-small">Nothing in the last hour.</div>')
+            + sec('recall', 'Recalled for this reply', recalled.length ? String(recalled.length) : 'nothing', chips ? `<div class="chr-recalled">${chips}</div>` : '<div class="chr-faint chr-small">Nothing in the last few messages brings back a small memory.</div>')
+            + sec('line', 'Timeline', tl.length ? `${tl.length} events` : 'empty', line || '<div class="chr-faint chr-small">No events yet.</div>');
+    } else c.body.innerHTML = busy
         + sec('up', 'Coming up', threads.length ? String(threads.length) : 'nothing pending', up || '<div class="chr-faint chr-small">No open threads.</div>')
         + sec('play', 'In play', 'for the next reply', play || '<div class="chr-faint chr-small">Nothing in the last few messages brings back a small memory.</div>')
         + sec('fresh', 'Just recorded', fresh.length ? `${fresh.length} in the last hour` : 'nothing new', fresh.join('') || '<div class="chr-faint chr-small">Nothing in the last hour.</div>')
         + sec('line', 'Timeline', tl.length ? `${tl.length} events` : 'empty', line || '<div class="chr-faint chr-small">No events yet.</div>');
-    if (col.foot) {
-        col.foot.hidden = false;
+    if (c.foot) {
+        c.foot.hidden = false;
         const type = app.cfg().colAddType || 'fact';
-        col.foot.innerHTML = `<form class="chr-coladd" data-col-form="add">
+        c.foot.innerHTML = `<form class="chr-coladd" data-col-form="add">
             <label class="chr-sr" for="chr_col_type">Memory type</label><select id="chr_col_type" class="text_pole" data-col-type>${C.TYPES.map((t) => `<option value="${t}" ${t === type ? 'selected' : ''}>${C.TYPE_LABEL[t]}</option>`).join('')}</select>
             <input type="text" class="text_pole" placeholder="Remember something…" aria-label="New memory" autocomplete="off">
             <button type="submit" class="chr-btn chr-sm is-primary">Add</button></form>`;
     }
 }
 
-function bindColumn(el) {
+function bindColumn(el, c = col) {
     if (el.dataset.chrBound) return;
     el.dataset.chrBound = '1';
     el.addEventListener('click', async (e) => {
@@ -894,12 +1112,12 @@ function bindColumn(el) {
         const st = app.getState();
         const k = b.dataset.col;
         if (k === 'start') { await app.start(); return; }
-        if (k === 'fold') { const o = colOpen(); o[b.dataset.key] = !o[b.dataset.key]; app.saveCfg(); renderColumn(); return; }
-        if (k === 'open') { open({ mode: 'float', view: 'all', section: b.dataset.section }); return; }
+        if (k === 'fold') { const o = c.dock ? dockOpen() : colOpen(); o[b.dataset.key] = !o[b.dataset.key]; app.saveCfg(); renderColumn(c); return; }
+        if (k === 'open') { if (c.dock) { setView('all'); ui.section = b.dataset.section; render(); } else open({ mode: 'float', view: 'all', section: b.dataset.section }); return; }
         if (!st) return;
         const m = st.memories.find((x) => x.id === b.dataset.id);
-        if (k === 'edit') { col.edit = b.dataset.id; renderColumn(); col.body.querySelector('.chr-colmem-form textarea')?.focus(); return; }
-        if (k === 'edit-cancel') { col.edit = null; renderColumn(); return; }
+        if (k === 'edit') { c.edit = b.dataset.id; renderColumn(c); c.body.querySelector('.chr-colmem-form textarea')?.focus(); return; }
+        if (k === 'edit-cancel') { c.edit = null; renderColumn(c); return; }
         if (k === 'pin' && m) { m.pin = !m.pin; m.updated = Date.now(); done(); return; }
         if (k === 'undo') { await undo(st, b.dataset.id, b.dataset.kind); return; }
         if (k === 'thread') { await threadOp(st, b.dataset.id, 'toggle'); }
@@ -914,10 +1132,10 @@ function bindColumn(el) {
         if (f.dataset.colForm === 'edit') {
             const m = st.memories.find((x) => x.id === f.dataset.id);
             const t = f.querySelector('textarea').value.trim();
-            col.edit = null;
+            c.edit = null;
             if (m && t && t !== C.current(m)) { m.v.push({ text: t, k: null }); m.updated = Date.now(); }
             done();
-            renderColumn();
+            renderColumn(c);
         } else {
             const inp = f.querySelector('input');
             const text = inp.value.trim();
@@ -931,7 +1149,7 @@ function bindColumn(el) {
         }
     });
     el.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape' && col.edit) { e.stopPropagation(); col.edit = null; renderColumn(); }
+        if (e.key === 'Escape' && c.edit) { e.stopPropagation(); c.edit = null; renderColumn(c); }
         if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && e.target.matches('.chr-colmem-form textarea')) { e.preventDefault(); e.target.form.requestSubmit(); }
     });
 }

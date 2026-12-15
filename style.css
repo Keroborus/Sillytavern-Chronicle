@@ -24,6 +24,7 @@
     --chr-t-promise: color-mix(in srgb, #e6b45e 80%, var(--chr-text));
     --chr-t-person: color-mix(in srgb, #8cc78a 80%, var(--chr-text));
     --chr-t-place: color-mix(in srgb, #5fc4b8 80%, var(--chr-text));
+    --chr-t-group: color-mix(in srgb, #8fb3e0 80%, var(--chr-text));
     --chr-t-object: color-mix(in srgb, #b5a3f0 80%, var(--chr-text));
     --chr-t-event: color-mix(in srgb, #e8876b 80%, var(--chr-text));
 }
@@ -294,6 +295,10 @@
     .chr-journal { grid-template-columns: minmax(0, 1fr); }
     .chr-pending { flex-direction: column; padding: 8px; }
     .chr-pending-label { writing-mode: horizontal-tb; transform: none; text-align: left; }
+    /* 1.5: the editor opens as a sheet over the view; sections are a strip under the top bar */
+    .chr-ws .chr-side.chr-sheet { display: flex; position: absolute; inset: 0; z-index: 5; border-left: 0; padding: 14px 14px calc(18px + env(safe-area-inset-bottom)); background: var(--chr-bg); }
+    .chr-ws .chr-subnav button { height: 34px; }
+    .chr-ws.is-full .chr-top { padding-top: max(8px, env(safe-area-inset-top)); }
 }
 
 /* ---------- forms and previews (SillyTavern popups) ---------- */
@@ -350,3 +355,59 @@
 .chr-coladd input { flex: 1; min-width: 0; margin: 0; }
 .chr-colpart .chr-btn.chr-sm { height: 32px; } .chr-colpart .chr-btn.is-primary { background: var(--chr-accent); border-color: var(--chr-accent); color: var(--lrt-accent-ink, #1b1512); font-weight: 600; }
 .chr-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+/* ───── 1.6: the column beside the chat (mode "dock"). Away from the tracker's dock, full height under the top
+   bar; the chat makes room for it. Narrower than 1001px it's the window again. ───── */
+.chr-ws.is-float.is-dock {
+    top: var(--tc-rail-t, var(--topBarBlockSize, 40px)) !important; bottom: var(--tc-rail-b, 0px); right: var(--tc-rail-r, 0px); left: auto !important; height: auto !important;
+    min-width: 0; min-height: 0; max-height: none; max-width: none; z-index: 30;
+    border: 0; border-left: 1px solid var(--chr-line2); border-radius: 0; resize: none; box-shadow: none;
+}
+.chr-ws.is-float.is-dock.is-dock-left { right: auto; left: var(--tc-rail-l, 0px) !important; border-left: 0; border-right: 1px solid var(--chr-line2); }
+.chr-ws.is-dock .chr-top { cursor: default; }
+.chr-ws.is-dock .chr-top:active { cursor: default; }
+.chr-dock-grip { position: absolute; top: 0; bottom: 0; left: -4px; width: 8px; z-index: 3; cursor: col-resize; }
+.chr-ws.is-dock-left .chr-dock-grip { left: auto; right: -4px; }
+html.chr-resizing, html.chr-resizing * { cursor: col-resize !important; user-select: none !important; }
+html.chr-resizing #sheld { transition: none !important; }
+/* ───── Room for the columns (shared by Tracker Styles and Chronicle, the same block in both): the tracker's
+   dock and Chronicle's column sit inside whatever SillyTavern's menu takes (Yggdrasil's menu rail on the top,
+   bottom, left or right, measured into --tc-rail-*), and the chat sits between them. ───── */
+@media (min-width: 1001px) {
+    html.tks-bn-docked.tks-bn-dock-left { --tks-room-l: calc(var(--tks-bn-dock-used, 360px) + 8px); }
+    html.tks-bn-docked:not(.tks-bn-dock-left) { --tks-room-r: calc(var(--tks-bn-dock-used, 360px) + 8px); }
+    html.chr-docked.chr-dock-left { --chr-room-l: calc(var(--chr-dock-w, 400px) + 8px); }
+    html.chr-docked:not(.chr-dock-left) { --chr-room-r: calc(var(--chr-dock-w, 400px) + 8px); }
+    html:is(.tks-bn-docked, .chr-docked) #sheld#sheld {
+        left: calc(var(--tc-rail-l, 0px) + var(--tks-room-l, 0px) + var(--chr-room-l, 0px)) !important;
+        right: calc(var(--tc-rail-r, 0px) + var(--tks-room-r, 0px) + var(--chr-room-r, 0px)) !important;
+        width: min(var(--sheldWidth, 100vw), calc(100vw - var(--tc-rail-l, 0px) - var(--tks-room-l, 0px) - var(--chr-room-l, 0px) - var(--tc-rail-r, 0px) - var(--tks-room-r, 0px) - var(--chr-room-r, 0px))) !important;
+        max-width: none !important;
+        margin-left: auto !important; margin-right: auto !important;
+    }
+}
+
+/* ───── 1.6.2: the column's own look (as on the mockup): name, Read now, workspace and fold on one row, the
+   reading status under it, the views as words; then Coming up, In play, Just recorded, Recalled, Timeline. ───── */
+.chr-ws.is-dock .chr-top.chr-docktop { flex-direction: column; align-items: stretch; flex-wrap: nowrap; gap: 6px; min-height: 0; padding: 9px 10px 10px 14px; background: var(--chr-side); }
+.chr-ws.is-dock .chr-dockrow { display: flex; align-items: center; gap: 6px; }
+.chr-ws.is-dock .chr-dockrow .chr-kicker { font-size: 11px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; color: var(--chr-muted); }
+.chr-ws.is-dock .chr-top .chr-dockrow .chr-btn.chr-sm { width: auto; height: 30px; padding: 0 11px; font-size: 12.5px; }
+.chr-ws.is-dock .chr-dockrow .chr-btn span { display: inline !important; }
+.chr-ws.is-dock .chr-dockstatus { font-size: 12px; color: var(--chr-faint); }
+.chr-ws.is-dock .chr-dock-err { color: var(--chr-warn); }
+.chr-ws.is-dock .chr-docktabs { display: flex; gap: 4px; }
+.chr-ws.is-dock .chr-docktabs button { height: 30px; padding: 0 11px; border-radius: 8px; border: 1px solid transparent; background: transparent; color: var(--chr-muted); font-size: 12.5px; }
+.chr-ws.is-dock .chr-docktabs button.on { border-color: var(--chr-accent); background: var(--chr-surf2); color: var(--chr-text); }
+.chr-ws.is-dock .chr-docknow { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px; padding: 12px; }
+.chr-ws.is-dock .chr-docknow .chr-colsec { flex: none; }
+.chr-ws.is-dock .chr-dockfoot { padding: 10px 12px; }
+.chr-ws.is-dock .chr-dockfoot .chr-coladd { width: 100%; }
+.chr-ws.is-dock .chr-dockfoot .chr-coladd select { flex: 0 0 96px; }
+.chr-ws.is-dock .chr-dockfoot .chr-coladd input { flex: 1; min-width: 0; }
+.chr-colpart .chr-colrow-note { display: block; font-size: 12px; color: var(--chr-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chr-ws.is-dock .chr-colrow { padding: 7px 8px; border-radius: 9px; background: var(--chr-surf); }
+.chr-ws.is-dock .chr-colrow-lead { width: 74px; }
+.chr-ws.is-dock .chr-recalled { border: 0; padding: 2px 0; }
+.chr-ws .chr-foldbtn svg { display: block; }
+.chr-ws .chr-foldbtn.is-right svg { transform: scaleX(-1); }

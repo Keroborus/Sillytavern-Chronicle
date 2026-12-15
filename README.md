@@ -33,7 +33,7 @@ Each section folds; which are open is remembered.
 - **Delete, edit or swipe a message, and whatever came from it goes.** If only a later update came from that message, the memory goes back to its previous version. An edited message is read again.
 - **Chapters.** Chronicle carries itself into the next chapter, and what came from the old chapter stays even though those messages aren't in the new chat. Chapters also puts Chronicle's memory into its recap.
 - **Chapters made before Chronicle.** **Read earlier chapters** (in the panel, or `/chronicle earlier`) follows the chapter links back from the open chat, reads those chats without opening them, writes their scene histories, and merges everything in as permanent memory. This chapter's own versions stay on top. **Read whole chat** offers to do this first.
-- **Swipes cost nothing.** By default the newest AI reply isn't read until you answer it.
+- **The newest messages settle first (1.5).** Nothing from the newest 10 messages is remembered yet: they're still in the story model's view, and a swipe, edit or delete there leaves no trace. That includes the tracker's milestones, which wait beside the timeline until their message is old enough. Set the number under Settings (0 turns it off; then only the newest AI reply waits until you answer it).
 
 ## Keeping it lean
 
@@ -71,6 +71,12 @@ Chronicle's reader skips anything marked Tracker. The story model is told to tru
 - **Milestone lorebook.** When it starts, Chronicle moves the chat's milestone lorebook entry onto its timeline and switches the entry off. The entry isn't deleted; switch it back on in the lorebook if you ever need it.
 
 ## The workspace
+
+**1.8.** Threads, timeline events and scene histories edit in one window (like memories). Tidy now also merges duplicate threads and closes settled ones, and merges timeline entries about the same development (gentler: it keeps every first and turning point); the Timeline's *Bring all back* returns hidden entries. Closing the full workspace goes back to the column or window it was opened from.
+
+**As a column (1.6).** Choose *Column* (in Settings, or "Keep it as a column beside the chat" in the ⋯ menu) and Chronicle stays docked beside the chat with the Now view on top, the chat making room for it. It sits opposite Tracker Styles' dock (and moves when that switches sides), stays open from chat to chat and after a reload, folds to a small button, and its inner edge drags to resize. Below 1001px wide it's the window again.
+
+On a phone (1.5), the sections are a strip under the top bar and a memory opens as a full-screen sheet with all its controls; the Now view is there too.
 
 Open it from the wand menu (**Chronicle**), from **Open** or **Window** in the settings, or with `/chronicle`. It opens **full screen** over the chat, or as a **window** beside it that stays open while you roleplay: drag it by its top bar, resize it from the corner, shrink it to a small button with **–**. It remembers where it was. On a phone the window becomes a bottom sheet. Switch between the two with the pop-out button (full screen) or **⋯ → Full screen** (window).
 

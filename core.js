@@ -12,8 +12,8 @@
  * see reconcile(). Pieces carried over from an earlier chapter are "settled" (key null) and never removed.
  */
 
-export const TYPES = ['relationship', 'fact', 'promise', 'person', 'place', 'object', 'event'];
-export const TYPE_LABEL = { relationship: 'Relationship', fact: 'Fact', promise: 'Promise', person: 'Person', place: 'Place', object: 'Object', event: 'Event' };
+export const TYPES = ['relationship', 'fact', 'promise', 'person', 'group', 'place', 'object', 'event'];
+export const TYPE_LABEL = { relationship: 'Relationship', fact: 'Fact', promise: 'Promise', person: 'Person', group: 'Organization', place: 'Place', object: 'Object', event: 'Event' };
 export const TYPE_ICON = { relationship: 'fa-heart', fact: 'fa-circle-info', promise: 'fa-handshake', person: 'fa-user', place: 'fa-location-dot', object: 'fa-gem', event: 'fa-bolt' };
 const MAX_VERSIONS = 4;
 
@@ -67,6 +67,7 @@ export function emptyState() {
         nextId: { m: 1, t: 1, e: 1, s: 1 },
         done: {}, breaks: {},
         memories: [], threads: [], timeline: [], scenes: [],
+        held: [], // tracker milestones for messages that are still settling (see holdReported)
         lastRun: null, lastError: null, imported: [],
     };
 }
@@ -78,7 +79,7 @@ export function normalizeState(st) {
     for (const [k, v] of Object.entries(emptyState())) if (!(k in out)) out[k] = v;
     out.nextId = Object.assign({ m: 1, t: 1, e: 1, s: 1 }, out.nextId);
     for (const k of ['done', 'breaks']) if (!out[k] || typeof out[k] !== 'object' || Array.isArray(out[k])) out[k] = {};
-    for (const k of ['memories', 'threads', 'timeline', 'scenes', 'imported']) if (!Array.isArray(out[k])) out[k] = [];
+    for (const k of ['memories', 'threads', 'timeline', 'scenes', 'imported', 'held']) if (!Array.isArray(out[k])) out[k] = [];
     if ((out.v || 1) < 2) {
         // v2: timeline entries lose the date pasted into their text (kept as the time when it's the better one)
         for (const e of out.timeline) {
@@ -263,6 +264,9 @@ export function reconcile(st, liveKeys) {
     st.scenes = st.scenes.filter((s) => s.settled || (s.keys || []).every((k) => live.has(k)));
     changed += sc - st.scenes.length;
 
+    const hd = st.held.length;
+    st.held = st.held.filter((h) => live.has(h.k));
+    changed += hd - st.held.length;
     for (const k of Object.keys(st.done)) if (!live.has(k)) delete st.done[k];
     for (const k of Object.keys(st.breaks)) if (!live.has(k)) delete st.breaks[k];
     return changed;
@@ -270,6 +274,8 @@ export function reconcile(st, liveKeys) {
 
 /** Makes everything permanent: used when a new chapter starts and the old messages are no longer in the chat. */
 export function settleAll(st) {
+    // milestones still settling are kept: their messages were copied into the new chapter as read
+    for (const h of st.held.splice(0)) addReported(st, h.reported, null, h.msg, h.off, h.zone);
     for (const m of st.memories) for (const x of m.v) x.k = null;
     for (const t of st.threads) { for (const x of t.v) x.k = null; if (t.closeK) t.closeK = null; }
     for (const e of st.timeline) e.k = null;
@@ -278,7 +284,6 @@ export function settleAll(st) {
 
 // ─────────────────────────────── what still needs reading ───────────────────────────────
 
-/** Indices (into the chat) of usable messages not read yet. With holdBack, a final AI reply waits for the user's answer. */
 /** Index of the message Chronicle started after (-1 = the whole chat counts). */
 export function startIndex(info, st) {
     if (st.startKey) { const at = info.find((x) => x.key === st.startKey); if (at) return at.i; }
@@ -286,20 +291,32 @@ export function startIndex(info, st) {
     return -1;
 }
 
-export function pendingIndices(info, st, holdBack = true) {
+/**
+ * Indices (into the chat) of usable messages not read yet. With `buffer`, the newest that many messages are still
+ * settling (they're in the story model's context anyway, and a swipe, edit or delete there costs nothing). Without
+ * a buffer, holdBack keeps a final AI reply waiting for the user's answer.
+ */
+export function pendingIndices(info, st, holdBack = true, buffer = 0) {
     const from = startIndex(info, st);
     const usable = info.filter((x) => x.usable && x.i > from);
     let last = usable.length;
-    if (holdBack && last && !usable[last - 1].user) last--;
+    if (buffer > 0) last = Math.max(0, last - buffer);
+    else if (holdBack && last && !usable[last - 1].user) last--;
     return usable.slice(0, last).filter((x) => !st.done[x.key]).map((x) => x.i);
+}
+
+/** Keys of the newest `buffer` usable messages: the ones still settling. */
+export function settlingKeys(info, buffer = 0) {
+    if (!(buffer > 0)) return new Set();
+    return new Set(info.filter((x) => x.usable).slice(-buffer).map((x) => x.key));
 }
 
 /**
  * The next stretch of chat to send: a little already-read context, then unread messages, up to `budget`
  * characters. Message numbers are the chat's own (#0 is the greeting).
  */
-export function buildBatch(info, st, { holdBack = true, budget = 14000, context = 2, perMessage = 4000 } = {}) {
-    const pending = new Set(pendingIndices(info, st, holdBack));
+export function buildBatch(info, st, { holdBack = true, buffer = 0, budget = 14000, context = 2, perMessage = 4000 } = {}) {
+    const pending = new Set(pendingIndices(info, st, holdBack, buffer));
     if (!pending.size) return null;
     const usable = info.filter((x) => x.usable);
     const first = usable.findIndex((x) => pending.has(x.i));
@@ -357,7 +374,7 @@ export function recallFor(st, text, max = 12, skip = ALWAYS) {
         if (skip && skip(m)) continue;
         let s = 0;
         for (const k of m.keys || []) if (mentions(text, k)) s += 3;
-        for (const a of m.about || []) if (mentions(text, a)) s += (m.type === 'person' || m.type === 'place' || m.type === 'object') ? 3 : 1;
+        for (const a of m.about || []) if (mentions(text, a)) s += (m.type === 'person' || m.type === 'group' || m.type === 'place' || m.type === 'object') ? 3 : 1;
         if (s >= 3 || (s > 0 && m.imp >= 2)) scored.push({ m, s: s + (m.imp || 1) });
     }
     return scored.sort((a, b) => b.s - a.s).slice(0, max).map((x) => x.m);
@@ -365,8 +382,126 @@ export function recallFor(st, text, max = 12, skip = ALWAYS) {
 
 // ─────────────────────────────── the reading request ───────────────────────────────
 
+/**
+ * Threads whose time came and went long ago (by the story clock) without being closed: closed as lapsed.
+ * The reader is asked about past-due threads first; this catches the ones it never settles.
+ * @returns {number} how many were closed
+ */
+export function lapseThreads(st, nowAt, hours = 48) {
+    if (nowAt == null) return 0;
+    let n = 0;
+    for (const t of st.threads) {
+        if (t.status !== 'open' || t.dueAt == null || nowAt - t.dueAt < hours * 60) continue;
+        Object.assign(t, { status: 'closed', lapsed: true, resolution: 'Lapsed: its time passed without it coming up again.', closed: null, closeK: null, updated: Date.now() });
+        n++;
+    }
+    return n;
+}
+
+/**
+ * 1.8.1: the thread check. The reader, busy with everything else, almost never closes or merges a thread, so
+ * after each reading a small separate request looks only at the open threads against the same messages.
+ */
+export function threadCheckRequest({ user, char, threads, batch, recent, now = '' }) {
+    const list = threads.map((t) => `${t.id} | ${t.title}${t.due ? ` | due ${t.due}` : ''} | ${current(t)}`).join('\n');
+    // pairs that share many words: likely the same arc, worth a look
+    const pairs = [];
+    for (let i = 0; i < threads.length; i++) for (let j = i + 1; j < threads.length; j++) {
+        const a = words(`${threads[i].title} ${current(threads[i])}`), b = words(`${threads[j].title} ${current(threads[j])}`);
+        if (overlap(a, b) >= 0.25) pairs.push(`${threads[i].id} and ${threads[j].id}`);
+    }
+    const system = `You keep the list of open story threads for a long roleplay between ${user} (played by the user) and ${char} (played by the AI). A thread is something still pending: a plan, a deadline, an upcoming event, a mystery, an unresolved conflict. Your only job is to keep that list honest.
+
+For EVERY open thread, decide one action:
+- "close": it's settled IN THESE MESSAGES: the event took place, the plan was carried out or dropped, the question was answered, the conflict ended. Give "msg" (the number of the message that settles it) and a one-line resolution saying what happened. Something due later than the story's current time is not settled just because it's planned or scheduled: keep it. A close without a message number is ignored.
+- "merge": it's about the same arc as another open thread (the same conflict, plan, mystery or event, however it's worded). Give "into": the id of the thread to keep, and the kept one gets "update" with a text that covers both.
+- "update": still pending, but what's pending changed. Give the full new text (one or two sentences).
+- "keep": still pending and nothing changed.
+
+Never keep two threads for the same thing; merge them.${pairs.length ? `\n\nThese pairs look like they might be the same arc; check them: ${pairs.join('; ')}.` : ''}
+${now ? `\nThe story's current time: ${now}.` : ''}
+
+Return ONLY JSON: {"threads": [{"id": "t3", "action": "close", "msg": 21, "resolution": "<one line>"}, {"id": "t4", "action": "merge", "into": "t7"}, {"id": "t7", "action": "update", "text": "<what's pending now>"}, {"id": "t9", "action": "keep"}]}`;
+    const userMsg = `# Open threads\n${list}\n\n# Recent events\n${recent || '(none)'}\n\n# The latest messages\n${batch}\n\nReturn only the JSON object.`;
+    return [{ role: 'system', content: system }, { role: 'user', content: userMsg }];
+}
+
+/** Applies a thread check. k: the key of the last message read (a delete or swipe there reopens what it closed). */
+export function applyThreadCheck(st, data, k = null, when = '') {
+    const r = { closed: 0, merged: 0, updated: 0 };
+    if (!data || !Array.isArray(data.threads)) return null;
+    const now = Date.now();
+    const open = new Map(st.threads.filter((t) => t.status === 'open').map((t) => [t.id, t]));
+    for (const x of data.threads) {
+        const t = open.get(x?.id);
+        if (!t) continue;
+        const action = String(x.action || '').toLowerCase();
+        if (action === 'update') {
+            const text = clampText(str(x.text, 2000), LIMITS.thread);
+            if (text && pushVersion(t, text, k)) { t.updated = now; r.updated++; }
+        }
+    }
+    for (const x of data.threads) {
+        const t = open.get(x?.id);
+        if (!t || t.status !== 'open') continue;
+        const action = String(x.action || '').toLowerCase();
+        if (action === 'close') {
+            if (!(Number(x.msg) >= 0) || x.msg === null || x.msg === '') continue;   // no evidence, no close
+            Object.assign(t, { status: 'closed', resolution: clampText(str(x.resolution, 2000), LIMITS.resolution) || 'Settled.', closed: when, closeK: k, updated: now });
+            r.closed++;
+        } else if (action === 'merge') {
+            const into = open.get(x.into);
+            if (!into || into === t || into.status !== 'open') continue;
+            if (!into.due && t.due) Object.assign(into, { due: t.due, dueAt: t.dueAt });
+            Object.assign(t, { status: 'closed', merged: into.id, resolution: `Merged into "${into.title}".`, closed: when, closeK: k, updated: now });
+            r.merged++;
+        }
+    }
+    return r;
+}
+
+/**
+ * 1.9: the timeline check. The tracker's Milestones field and the reader each name the same development in
+ * their own words ("Legal challenge to the courtship", "First legal objection lodged"), so after a reading a
+ * small request looks at the newest entries and merges the ones about the same moment. It only merges.
+ */
+export function timelineCheckRequest(st, { user, char, n = 25 }) {
+    const list = visibleTimeline(st).slice(-n).map((e) => `${e.id} | ${e.when || 'no date'} | ${e.event}`).join('\n');
+    const system = `You look after the timeline of a long roleplay between ${user} (played by the user) and ${char} (played by the AI). Two sources add to it and often name the same development twice in different words.
+
+Find entries that are about the same moment or the same development (the same decision, the same challenge, the same first), however they're worded, and merge each such group into one entry: 3–12 words, past tense, no date in the text, with the most accurate time from the group copied exactly.
+
+Leave everything else alone. Don't merge things that merely happened on the same day, and don't drop anything.
+
+Return ONLY JSON: {"merge": [{"ids": ["e12", "e15"], "event": "<3–12 words>", "when": "<one of the group's times>"}]}
+Return {"merge": []} when there's nothing to merge.`;
+    return [{ role: 'system', content: system }, { role: 'user', content: `# The newest timeline entries\n${list}\n\nReturn only the JSON object.` }];
+}
+
+/** Applies a timeline check: each group becomes its first entry, the rest are hidden (shown again from the Timeline). */
+export function applyTimelineCheck(st, data) {
+    if (!data || !Array.isArray(data.merge)) return null;
+    const pool = new Map(visibleTimeline(st).map((e) => [e.id, e]));
+    let merged = 0;
+    for (const g of data.merge) {
+        const ids = asList(g?.ids).filter((id) => pool.has(id));
+        if (ids.length < 2) continue;
+        const group = ids.map((id) => pool.get(id));
+        // a hand-written entry wins; otherwise the earliest one
+        const main = group.find((e) => e.origin === 'manual') || group[0];
+        const text = clampText(splitLeadingWhen(str(g.event, 400)).text, LIMITS.event);
+        if (text && main.origin !== 'manual') main.event = text;
+        const when = String(g.when || '');
+        const src = group.find((e) => e.when === when);
+        if (src && src !== main) Object.assign(main, { when: src.when, ...(src.at != null ? { at: src.at } : {}) });
+        for (const e of group) if (e !== main) { Object.assign(e, { hidden: true, tidied: 'merged', mergedInto: main.id }); pool.delete(e.id); merged++; }
+    }
+    if (merged) st.timeline = sortTimeline(st.timeline);
+    return { merged };
+}
+
 /** What the reader is shown of the memory so far: everything that always applies, and what the batch mentions. */
-export function knownBlock(st, batchText, maxRecall = 40) {
+export function knownBlock(st, batchText, maxRecall = 40, nowAt = null) {
     const lines = [];
     const act = activeMemories(st);
     const always = act.filter(ALWAYS);
@@ -374,7 +509,8 @@ export function knownBlock(st, batchText, maxRecall = 40) {
     const fmt = (m) => `${m.id} [${m.type}] ${(m.about || []).join(', ')}${m.keys?.length ? ` (keys: ${m.keys.join(', ')})` : ''}: ${current(m)}`;
     if (always.length || recall.length) lines.push('## Memories', ...always.map(fmt), ...recall.filter((m) => !always.includes(m)).map(fmt));
     const open = st.threads.filter((t) => t.status === 'open');
-    if (open.length) lines.push('', '## Open threads', ...open.map((t) => `${t.id} ${t.title}${t.due ? ` (due ${t.due})` : ''}: ${current(t)}`));
+    const late = (t) => nowAt != null && t.dueAt != null && nowAt > t.dueAt + 60;
+    if (open.length) lines.push('', '## Open threads (close the ones the new messages settle)', ...open.map((t) => `${t.id} ${t.title}${t.due ? ` (due ${t.due})` : ''}${late(t) ? ' [PAST DUE: if it happened, was done or was dropped, close it]' : ''}: ${current(t)}`));
     const vtl = st.timeline.filter((e) => !e.hidden);
     if (vtl.length) lines.push('', '## Timeline (latest 15)', ...vtl.slice(-15).map((e) => `- ${e.when ? `${e.when}: ` : ''}${e.event}`));
     const hidden = act.length - always.length - recall.filter((m) => !always.includes(m)).length;
@@ -407,6 +543,7 @@ Memory types:
 - fact: something established that stays true: a secret, a skill, a history, a preference, who knows what.
 - promise: a commitment someone made that hasn't been kept or broken yet. Retire it when it's kept or broken.
 - person: a minor character by name, with who they are (role, where they were met). Main characters don't need these.
+- group: a named organization or group (a team, an agency, a council, a royal house, a company) and what it is or who leads it. "about" holds the group's name.
 - place: a named place (a restaurant, a street, a room) and what it is.
 - object: a specific object that matters (a gift, a weapon, a book with a story behind it).
 - event: a specific moment characters are likely to bring up again ("Loki kept a copy of Evie's dissertation"). NOT a log of what happened: scene histories already cover that.
@@ -417,12 +554,16 @@ Rules:
 - No play-by-play ("then he said…, then she…"), no quotes longer than a few words, no recaps of a whole conversation.
 - Skip descriptive color: smells, decor, food, how a room looks, gestures, outfits, moods of the moment.
 - Record only what the messages actually say. No guesses, no interpretation of feelings that weren't shown.
+- Something only suggested, offered, planned, imagined or joked about did not happen: record it as that ("Loki suggested…"), or as a thread, never as a done event, gift or fact.
 - Small named things matter: the restaurant's name, the waiter's name, the title of the book. Record them.
 - Prefer "update" over "add" when an existing memory covers the same thing. Use the ids from "What's already recorded". Never add a duplicate, and never file the same thing under two types.
 - "about" uses the name the story calls them by (usually the first name). "keys" are 1–4 short words or names likely to appear when it becomes relevant again.
 - importance: 3 = shapes the whole story, 2 = matters for a while, 1 = small detail.
 - Most batches add 0–4 memories. Many add none.
-- Threads are story arcs and open questions: plans, deadlines, upcoming events, mysteries, unresolved conflicts. Close them when they resolve. Most batches open none.
+- Threads are story arcs and open questions: plans, deadlines, upcoming events, mysteries, unresolved conflicts. Most batches open none.
+- Before opening a thread, look at the open ones: if one already covers the same arc (the same conflict, plan, mystery or event), update that one instead. Never open a second thread for the same thing.
+- Check every open thread against the new messages. Close it ("op": "close", with a one-line resolution) when it happened, was carried out, was called off, was answered, or stopped mattering. A scheduled event that takes place in these messages is closed, not updated.
+- Update a thread only when something about it changed. Never update one just to say nothing happened.
 - A thread's "due": when it's scheduled or due, if the story says (a dinner at 7, a holiday starting the 21st, "by Saturday"). Write it as a full date in the same format as the message times (e.g. "Saturday, December 21, 2024, 8:00 AM"), worked out from the message's own date. Leave it out when there's no date.
 - Timeline: only real turning points or firsts (first meeting, first kiss, a confession, a move, an injury, a big decision). At most one per batch, usually none. 3–12 words, no date in the text. Never add one that's already on the timeline.
 - scene_breaks: a message that clearly starts a new scene (a time skip, a move to a different place). Usually empty.
@@ -567,7 +708,7 @@ export function applyReading(st, data, at) {
     const keyOf = (n) => { const k = at.byNum[Number(n)]; return k && newSet.has(k) ? k : at.byNum[at.lastNew]; };
     const numOf = (n) => (newSet.has(at.byNum[Number(n)]) ? Number(n) : at.lastNew);
     const now = Date.now();
-    const lim = Object.assign({ adds: 6, events: 2, threads: 2 }, at.limits || {});
+    const lim = Object.assign({ adds: 6, events: 2, threads: 1 }, at.limits || {});
     // running-clock time for a written time seen in message n: its local time plus that message's zone offset
     const atFor = (when, n) => {
         const w = storyMinutes(when);
@@ -769,6 +910,32 @@ export function addReported(st, reported, k, msg, off = 0, msgZone = null) {
     return { own: mine.map((e) => ({ event: e.event, when: e.when })), added: fresh.length };
 }
 
+/**
+ * The same report for a message that's still settling: it waits beside the timeline (a swipe or regenerate
+ * replaces it, a delete or edit drops it) and goes onto the timeline once the message is old enough.
+ */
+export function holdReported(st, reported, k, msg, off = 0, msgZone = null) {
+    const list = (reported || []).map((r) => ({ event: str(r?.event, 2000), when: str(r?.when, 80) })).filter((r) => r.event);
+    st.held = st.held.filter((h) => h.k !== k);
+    // a swipe replaces its own earlier report on the timeline too (from before the message was settling)
+    if (k != null) st.timeline = st.timeline.filter((e) => !(e.origin === 'tracker' && e.k === k));
+    if (list.length) st.held.push({ k, msg, off, zone: msgZone, reported: list, created: Date.now() });
+    return { own: list, added: list.length };
+}
+
+/** Moves held milestones whose messages have settled onto the timeline. @returns {number} how many messages */
+export function foldHeld(st, liveKeys, settling) {
+    let n = 0;
+    st.held = st.held.filter((h) => {
+        if (!liveKeys.has(h.k)) return false;
+        if (settling.has(h.k)) return true;
+        addReported(st, h.reported, h.k, h.msg, h.off, h.zone);
+        n++;
+        return false;
+    });
+    return n;
+}
+
 // ─────────────────────────────── scenes ───────────────────────────────
 
 /**
@@ -809,7 +976,7 @@ export function scenesToWrite(scenes, st) {
 }
 
 export function sceneRequest({ user, char, transcript, words: n = 90 }) {
-    const system = `You write short scene histories for a long roleplay between ${user} (played by the user) and ${char} (played by the AI). A writer continuing the story will read them to remember what happened. Use only what the messages say.
+    const system = `You write short scene histories for a long roleplay between ${user} (played by the user) and ${char} (played by the AI). A writer continuing the story will read them to remember what happened. Use only what the messages say. Don't add objects, gifts, vows or events that no message states outright, and don't turn what was only talked about, suggested or planned into something that happened; a wrong detail here gets repeated in the story.
 
 Return ONLY a JSON object:
 {"title": "<3–7 words>", "where": "<the place, short>", "summary": "<2–4 sentences, at most ${n} words: what happened, what changed between the characters, anything decided or revealed>"}`;
@@ -1021,8 +1188,9 @@ export function scenesToWriteFinished(scenes, st) {
 // ─────────────────────────────── tidying (consolidation) ───────────────────────────────
 
 /** When a list is longer than this, it gets tidied; the tidy aims for about 60% of it. */
-export const TIDY_AT = { event: 20, fact: 40, person: 30, place: 25, object: 25, promise: 12, timeline: 30 };
+export const TIDY_AT = { event: 20, fact: 40, person: 30, group: 20, place: 25, object: 25, promise: 12, timeline: 40, threads: 8 };
 export const visibleTimeline = (st) => st.timeline.filter((e) => !e.hidden);
+const openThreads = (st) => st.threads.filter((t) => t.status === 'open');
 const tidyable = (st, type) => activeMemories(st).filter((m) => m.type === type && !m.pin);
 const tlTidyable = (st) => visibleTimeline(st).filter((e) => e.origin !== 'manual' && e.origin !== 'import');
 
@@ -1030,8 +1198,10 @@ const tlTidyable = (st) => visibleTimeline(st).filter((e) => e.origin !== 'manua
 export function tidyTargets(st, all = false) {
     const out = [];
     for (const [type, at] of Object.entries(TIDY_AT)) {
-        const n = type === 'timeline' ? tlTidyable(st).length : tidyable(st, type).length;
-        if (n > at || (all && n >= 6)) out.push({ kind: type, n, target: Math.max(4, Math.round(Math.min(n, at) * 0.6)) });
+        const n = type === 'timeline' ? tlTidyable(st).length : type === 'threads' ? openThreads(st).length : tidyable(st, type).length;
+        // the timeline and threads are only merged and settled, not cut down hard
+        const share = type === 'timeline' ? 0.8 : type === 'threads' ? 0.75 : 0.6;
+        if (n > at || (all && n >= (type === 'threads' ? 3 : 6))) out.push({ kind: type, n, target: Math.max(4, Math.round((type === 'timeline' || type === 'threads' ? n : Math.min(n, at)) * share)) });
     }
     // lists with entries far over the length limit get shortened even when they aren't long
     for (const type of TYPES) {
@@ -1044,13 +1214,29 @@ export function tidyTargets(st, all = false) {
 }
 
 export function tidyRequest(st, kind, target, { user, char, ownership }) {
+    if (kind === 'threads') {
+        const list = openThreads(st).map((t) => `${t.id} | ${t.title}${t.due ? ` | due ${t.due}` : ''} | ${current(t)}`).join('\n');
+        const recent = visibleTimeline(st).slice(-15).map((e) => `- ${e.when ? `${e.when}: ` : ''}${e.event}`).join('\n');
+        const scenes = st.scenes.slice(-3).map((x) => `- ${x.title}${x.to ? ` (to ${x.to})` : ''}: ${x.text}`).join('\n');
+        const system = `You tidy the open story threads of a long roleplay between ${user} (played by the user) and ${char} (played by the AI). A thread is an arc or open question still in play: a plan, a deadline, an upcoming event, a mystery, an unresolved conflict.
+
+- Merge threads about the same arc (the same conflict, plan, mystery or event, however they're worded) into one: give it a short title and one up-to-date sentence or two of what's pending.
+- Close threads the story has settled (it happened, was done, was called off, was answered) or that stopped mattering, with a one-line resolution. Use the recent events and scenes below to judge.
+- Keep the rest as they are (list them in "keep" alone). Aim for at most ${target} open threads.
+- Keep a due date only if one of the merged threads has it; copy it exactly.
+
+Return ONLY JSON:
+{"keep": [{"ids": ["t3", "t9"], "title": "<short name>", "text": "<what's pending>", "due": "<copied, or empty>"}], "close": [{"id": "t4", "resolution": "<how it ended>"}]}
+Every id must appear exactly once, in "keep" (alone or merged) or in "close".`;
+        return [{ role: 'system', content: system }, { role: 'user', content: `# Open threads\n${list}\n\n# Recent events\n${recent || '(none)'}\n\n# Recent scenes\n${scenes || '(none)'}\n\nReturn only the JSON object.` }];
+    }
     if (kind === 'timeline') {
         const list = tlTidyable(st).map((e) => `${e.id} | ${e.when || 'no date'} | ${e.event}`).join('\n');
         const fixed = visibleTimeline(st).filter((e) => e.origin === 'manual' || e.origin === 'import').map((e) => `- ${e.when}: ${e.event}`).join('\n');
         const system = `You tidy the timeline of a long roleplay between ${user} (played by the user) and ${char} (played by the AI). A timeline holds only the story's real turning points and firsts (first meeting, first kiss, a confession, a move, an injury, a big decision), not everything that happened.
 
-- Keep at most ${target} events. Drop small moments (messages sent, errands, meals, conversations that changed nothing).
-- Merge entries about the same moment into one, keeping the most accurate time from among them.
+- Merge entries about the same moment or the same development into one, even when they're worded differently ("Legal challenge to the courtship" and "First legal objection lodged" are one event), keeping the most accurate time from among them.
+- Drop only small moments (messages sent, errands, meals, conversations that changed nothing). Keep every first and every turning point. Keep about ${target} events.
 - Each kept event: 3–12 words, past tense, no date in the text.
 ${fixed ? `- These are on the timeline already and stay; don't repeat them:\n${fixed}\n` : ''}
 Return ONLY JSON: {"keep": [{"ids": ["e3", "e7"], "event": "<3–12 words>", "when": "<one of the given times, copied exactly>"}]}
@@ -1084,6 +1270,34 @@ export function applyTidy(st, kind, data) {
     const r = { kept: 0, merged: 0, dropped: 0 };
     if (!data || typeof data !== 'object' || !Array.isArray(data.keep)) return null;
     const now = Date.now();
+    if (kind === 'threads') {
+        const pool = new Map(openThreads(st).map((t) => [t.id, t]));
+        const used = new Set();
+        for (const g of data.keep) {
+            const ids = asList(g?.ids).filter((id) => pool.has(id) && !used.has(id));
+            if (!ids.length) continue;
+            ids.forEach((id) => used.add(id));
+            const group = ids.map((id) => pool.get(id));
+            const main = group[0];
+            const title = str(g.title, 120), text = clampText(str(g.text, 2000), LIMITS.thread);
+            if (title) main.title = title;
+            if (text && text !== current(main)) pushVersion(main, text, group.map((t) => t.v[t.v.length - 1]?.k).filter(Boolean).pop() ?? null);
+            const due = str(g.due, 80);
+            const src = group.find((t) => t.due && t.due === due);
+            if (src && src !== main) Object.assign(main, { due: src.due, dueAt: src.dueAt });
+            main.updated = now;
+            for (const t of group.slice(1)) { Object.assign(t, { status: 'closed', merged: main.id, resolution: `Merged into "${main.title}".`, closeK: null, updated: now }); r.merged++; }
+            r.kept++;
+        }
+        for (const x of asList(data.close)) {
+            const t = pool.get(x?.id);
+            if (!t || used.has(t.id)) continue;
+            used.add(t.id);
+            Object.assign(t, { status: 'closed', tidied: true, resolution: clampText(str(x.resolution, 2000), LIMITS.resolution) || 'Settled.', closeK: null, updated: now });
+            r.dropped++;
+        }
+        return used.size ? r : null;
+    }
     if (kind === 'timeline') {
         const pool = new Map(tlTidyable(st).map((e) => [e.id, e]));
         const used = new Set();
@@ -1095,11 +1309,11 @@ export function applyTidy(st, kind, data) {
             const whens = ids.map((id) => pool.get(id).when);
             main.event = clampText(splitLeadingWhen(str(g.event, 400)).text || main.event, LIMITS.event);
             if (g.when && whens.includes(String(g.when))) main.when = String(g.when);
-            for (const id of ids.slice(1)) { pool.get(id).hidden = true; r.merged++; }
+            for (const id of ids.slice(1)) { Object.assign(pool.get(id), { hidden: true, tidied: 'merged' }); r.merged++; }
             r.kept++;
         }
         if (!used.size) return null; // nothing usable came back: change nothing
-        for (const [id, e] of pool) if (!used.has(id)) { e.hidden = true; r.dropped++; }
+        for (const [id, e] of pool) if (!used.has(id)) { Object.assign(e, { hidden: true, tidied: 'dropped' }); r.dropped++; }
         st.timeline = sortTimeline(st.timeline);
         return r;
     }

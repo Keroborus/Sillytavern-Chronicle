@@ -25,8 +25,10 @@ const DEFAULTS = {
     autoStart: true,          // start keeping memory in a chat the first time a reply arrives there
     profile: '',              // connection profile for reading; '' = the one selected now
     tokens: 3000,
+    temperature: 0.3,         // the reading model's temperature: low keeps it to what the messages say
     everyN: 4,                // read once this many messages are waiting
-    holdBack: true,           // the newest AI reply waits until you answer it (swipes don't cost anything)
+    buffer: 10,               // the newest this many messages settle before anything from them is remembered (0 = off)
+    holdBack: true,           // with no buffer: the newest AI reply waits until you answer it (swipes don't cost anything)
     budget: 14000,            // characters of chat per reading
     scenes: true,
     sceneGap: 90,             // minutes of in-story time that start a new scene
@@ -41,6 +43,8 @@ const DEFAULTS = {
     trackerTimeline: true,    // Tracker's Milestones field reads and writes the timeline
     takeOverBook: true,       // import the tracker's milestone lorebook entry and switch it off
     ownership: null,          // null = the defaults in core.js
+    threadCheck: true,
+    timelineCheck: true,      // after each reading, a small request merges timeline entries about the same moment        // after each reading, a small request closes, merges and updates the open threads
     autoTidy: true,           // tidy a list (merge, drop trivia, shorten) when it grows past its limit
     relativeTimes: true,      // "yesterday", "3 days ago", "in 2 days" next to dates, counted from the tracker's current time
 };
@@ -55,6 +59,8 @@ function cfg() {
     return es[ID];
 }
 const saveCfg = () => ctx().saveSettingsDebounced();
+/** How many of the newest messages are still settling. */
+const buf = () => Math.max(0, Math.min(60, Math.round(Number(cfg().buffer) || 0)));
 const ownership = () => (Array.isArray(cfg().ownership) && cfg().ownership.length ? cfg().ownership : C.DEFAULT_OWNERSHIP);
 
 // ───────────────────────────── chat state ─────────────────────────────
@@ -125,9 +131,11 @@ function reconcileNow() {
     const st = getState();
     if (!st) return 0;
     const carried = checkCarried(st);
-    const live = new Set(info().map((x) => x.key));
+    const inf = info();
+    const live = new Set(inf.map((x) => x.key));
     const n = C.reconcile(st, live);
-    if (n || carried) { save(); changed(); }
+    const folded = C.foldHeld(st, live, C.settlingKeys(inf, buf()));
+    if (n || carried || folded) { save(); changed(); }
     return n;
 }
 
@@ -172,7 +180,9 @@ async function callModel(messages, tokens) {
     const all = profiles();
     const p = all.find((x) => x.id === s.profile) || null;
     if (p && c.ConnectionManagerRequestService) {
-        const res = await c.ConnectionManagerRequestService.sendRequest(p.id, messages, tokens, { extractData: true, includePreset: false, stream: false });
+        // the profile's preset is left out (it would bring the roleplay's settings); Chronicle sends its own temperature
+        const temp = Number(s.temperature);
+        const res = await c.ConnectionManagerRequestService.sendRequest(p.id, messages, tokens, { extractData: true, includePreset: false, stream: false }, Number.isFinite(temp) ? { temperature: temp } : {});
         return typeof res === 'string' ? res : (res?.content ?? res?.text ?? '');
     }
     const system = messages.find((m) => m.role === 'system')?.content || '';
@@ -207,8 +217,13 @@ async function run({ all = false, force = false } = {}) {
         return; // the messages already here count as read
     }
     reconcileNow();
-    const waiting = C.pendingIndices(info(), st, s.holdBack).length;
+    if (C.lapseThreads(st, storyNowAt())) { save(); changed(); }
+    const waiting = C.pendingIndices(info(), st, s.holdBack, buf()).length;
     if (!force && !all && waiting < s.everyN) { await writeScenes(); return; }
+    if (!waiting && force && !all) {
+        toastr.info(buf() ? `Nothing to read yet. The newest ${buf()} messages are settling; they're read once newer ones push them back.` : 'Nothing new to read.', 'Chronicle');
+        return;
+    }
     busy = true; stopFlag = false;
     const id = chatId();
     try {
@@ -216,11 +231,11 @@ async function run({ all = false, force = false } = {}) {
         do {
             const inf = info();
             st = getState();
-            const b = C.buildBatch(inf, st, { holdBack: all ? false : s.holdBack, budget: s.budget });
+            const b = C.buildBatch(inf, st, { holdBack: all ? false : s.holdBack, buffer: buf(), budget: s.budget });
             if (!b) break;
             progress.text = `Reading messages #${b.from}–#${b.to}…`;
             changed();
-            const msgs = C.readRequest({ user: ctx().name1, char: ctx().name2, known: C.knownBlock(st, b.text), batch: b.text, ownership: ownership() });
+            const msgs = C.readRequest({ user: ctx().name1, char: ctx().name2, known: C.knownBlock(st, b.text, 40, storyNowAt()), batch: b.text, ownership: ownership() });
             const raw = await callModel(msgs, s.tokens);
             if (chatId() !== id) throw new Error('The chat changed while reading; nothing was saved.');
             const data = C.parseJson(raw);
@@ -245,9 +260,11 @@ async function run({ all = false, force = false } = {}) {
             save();
             console.log(LOG, `read #${b.from}–#${b.to}`, r);
             changed();
+            await checkThreads(b, inf, at);
+            await checkTimeline();
             rounds++;
             await writeScenes();
-        } while ((all || rounds < 2) && !stopFlag && C.pendingIndices(info(), getState(), all ? false : s.holdBack).length >= (all ? 1 : s.everyN));
+        } while ((all || rounds < 2) && !stopFlag && C.pendingIndices(info(), getState(), all ? false : s.holdBack, buf()).length >= (all ? 1 : s.everyN));
     } catch (e) {
         console.error(LOG, e);
         const st2 = getState();
@@ -286,7 +303,7 @@ async function tidy({ max = 1, all = false, inside = false } = {}) {
     try {
         for (const t of targets) {
             if (stopFlag) break;
-            progress.text = `Tidying ${t.kind === 'timeline' ? 'the timeline' : `${t.kind} memories`} (${t.n} → about ${t.target})…`;
+            progress.text = `Tidying ${t.kind === 'timeline' ? 'the timeline' : t.kind === 'threads' ? 'the open threads' : `${t.kind} memories`} (${t.n} → about ${t.target})…`;
             changed();
             st = getState();
             const raw = await callModel(C.tidyRequest(st, t.kind, t.target, { user: ctx().name1, char: ctx().name2, ownership: ownership() }), Math.max(cfg().tokens, 4000));
@@ -306,6 +323,54 @@ async function tidy({ max = 1, all = false, inside = false } = {}) {
         changed();
     }
     return done;
+}
+
+/** 1.8.1: after a reading, the open threads alone against the same messages: close, merge, update. */
+async function checkThreads(b, inf, at) {
+    if (!cfg().threadCheck || stopFlag) return;
+    const id = chatId();
+    const st = getState();
+    const open = st?.threads.filter((t) => t.status === 'open') || [];
+    if (!open.length) return;
+    try {
+        progress.text = `Checking ${open.length} open thread${open.length === 1 ? '' : 's'}…`;
+        changed();
+        const recent = C.visibleTimeline(st).slice(-12).map((e) => `- ${e.when ? `${e.when}: ` : ''}${e.event}`).join('\n');
+        const raw = await callModel(C.threadCheckRequest({ user: ctx().name1, char: ctx().name2, threads: open, batch: b.text, recent, now: storyNow() }), 1500);
+        if (chatId() !== id) return;
+        const last = at.lastNew;
+        const r = C.applyThreadCheck(getState(), C.parseJson(raw), b.byNum[last] ?? null, inf[last]?.time || '');
+        if (!r) { console.warn(LOG, 'thread check unreadable', raw); return; }
+        console.log(LOG, 'thread check', r);
+        if (r.closed || r.merged || r.updated) { save(); changed(); }
+    } catch (e) {
+        console.warn(LOG, 'thread check failed', e);
+    }
+}
+
+/** 1.9: after a reading, the newest timeline entries alone: merge the ones about the same moment. */
+let tlSeen = '';
+async function checkTimeline() {
+    if (!cfg().timelineCheck || stopFlag) return;
+    const id = chatId();
+    const st = getState();
+    const vis = st ? C.visibleTimeline(st) : [];
+    if (vis.length < 2) return;
+    const sig = vis.slice(-25).map((e) => e.id).join(',');
+    if (sig === tlSeen) return;   // nothing new since the last check
+    try {
+        progress.text = 'Checking the timeline for doubles…';
+        changed();
+        const raw = await callModel(C.timelineCheckRequest(st, { user: ctx().name1, char: ctx().name2 }), 800);
+        if (chatId() !== id) return;
+        const r = C.applyTimelineCheck(getState(), C.parseJson(raw));
+        if (!r) { console.warn(LOG, 'timeline check unreadable', raw); return; }
+        tlSeen = C.visibleTimeline(getState()).slice(-25).map((e) => e.id).join(',');
+        console.log(LOG, 'timeline check', r);
+        if (r.merged) { save(); changed(); }
+    } catch (e) {
+        console.warn(LOG, 'timeline check failed', e);
+    }
 }
 
 /** Writes histories for finished scenes (a few at a time). */
@@ -551,7 +616,7 @@ function newScene() {
 async function tidyAll() {
     if (!getState()) return;
     const n = await tidy({ max: 10, all: true });
-    toastr.info(n ? `Tidied ${n} list${n === 1 ? '' : 's'}. Tidied-away memories are under "Retired"; hidden timeline entries can be shown from the Timeline.` : 'Nothing needed tidying.', 'Chronicle');
+    toastr.info(n ? `Tidied ${n} list${n === 1 ? '' : 's'}. Tidied-away memories are under "Retired", merged and settled threads under "Resolved", and hidden timeline entries can be shown from the Timeline.` : 'Nothing needed tidying.', 'Chronicle');
 }
 function chatTitle() {
     const c = ctx();
@@ -561,7 +626,7 @@ function chatTitle() {
     return name || (chapter ? `${c.name2} · Part ${chapter}` : c.name2 || 'Chronicle');
 }
 const uiApp = {
-    ctx, cfg, saveCfg, ownership, getState, save, info, hasChat, chatTitle,
+    ctx, cfg, saveCfg, buf, ownership, getState, save, info, hasChat, chatTitle,
     storyNow, storyNowAt, storyText, recallText, recentText: () => recentText(cfg().recallScan), clockOf: (t) => clockOf(t),
     isBusy: () => busy, progress: () => progress.text, stop: () => { stopFlag = true; toastr.info('Stopping after the current request…', 'Chronicle'); },
     run: () => run({ force: true }), tidyAll, readWholeChat, readEarlierChapters, earlierPending, newScene,
@@ -576,7 +641,13 @@ const api = {
     timelineActive: () => cfg().enabled && cfg().trackerTimeline && !!getState(),
     /** Tracker: will a reported milestone go to the timeline (Chronicle running here, or about to start)? */
     takesTimeline: () => cfg().enabled && cfg().trackerTimeline && hasChat() && (!!getState() || cfg().autoStart),
-    timeline: () => (getState()?.timeline || []).filter((e) => !e.hidden).map((e) => ({ event: e.event, when: e.when, at: C.whenAt(e) })),
+    timeline: () => {
+        const st = getState();
+        if (!st) return [];
+        // milestones still settling count too, so the tracker doesn't report them again
+        const held = st.held.flatMap((h) => h.reported.map((r) => ({ event: r.event, when: r.when, at: C.storyMinutes(r.when) })));
+        return [...st.timeline.filter((e) => !e.hidden).map((e) => ({ event: e.event, when: e.when, at: C.whenAt(e) })), ...held];
+    },
     /** Tracker: what its Milestones field reported for message `mesNum`. Starts Chronicle in the chat if needed. */
     addReported: async (reported, mesNum) => {
         if (!cfg().enabled || !cfg().trackerTimeline || !hasChat()) return null;
@@ -584,7 +655,11 @@ const api = {
         if (!st) return null;
         const m = ctx().chat?.[mesNum];
         const inf = info();
-        const r = C.addReported(st, reported, m ? C.messageKey(m) : null, mesNum, inf[mesNum]?.off || 0, inf[mesNum]?.zone ?? null);
+        const k = m ? C.messageKey(m) : null;
+        // a message that's still settling holds its milestones until it's old enough (a swipe replaces them)
+        const r = k != null && C.settlingKeys(inf, buf()).has(k)
+            ? C.holdReported(st, reported, k, mesNum, inf[mesNum]?.off || 0, inf[mesNum]?.zone ?? null)
+            : C.addReported(st, reported, k, mesNum, inf[mesNum]?.off || 0, inf[mesNum]?.zone ?? null);
         save();
         updateInjection();
         changed();
@@ -660,17 +735,21 @@ function addSettings() {
     const html = `<div class="chronicle-settings inline-drawer">
         <div class="inline-drawer-toggle inline-drawer-header"><b>Chronicle</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
         <div class="inline-drawer-content">
-            <div class="chr-set-row"><span id="chr_set_status"></span><button class="menu_button" id="chr_open"><i class="fa-solid fa-book-journal-whills"></i> Open</button><button class="menu_button" id="chr_open_win" title="Open as a window beside the chat"><i class="fa-solid fa-up-right-from-square"></i> Window</button></div>
+            <div class="chr-set-row"><span id="chr_set_status"></span><button class="menu_button" id="chr_open"><i class="fa-solid fa-book-journal-whills"></i> Open</button><button class="menu_button" id="chr_open_win" title="Open as a window over the chat"><i class="fa-solid fa-up-right-from-square"></i> Window</button><button class="menu_button" id="chr_open_dock" title="Open as a column beside the chat (it stays open from chat to chat)"><i class="fa-solid fa-table-columns"></i> Column</button></div>
             <label class="checkbox_label"><input type="checkbox" data-chr="enabled"><span>On</span></label>
             <label class="checkbox_label"><input type="checkbox" data-chr="autoStart"><span>Start by itself in a chat when the next reply arrives (from that point on)</span></label>
             <label>Model that reads the chat<select class="text_pole" data-chr="profile" id="chr_profile">${profileOpts()}</select></label>
             <small>A fast, cheap model is best (the one your tracker uses works well). It reads in the background and never writes story text.</small>
             <hr>
             <label>Read once this many messages are waiting<input class="text_pole" type="number" min="1" max="40" data-chr="everyN"></label>
-            <label class="checkbox_label"><input type="checkbox" data-chr="holdBack"><span>Wait until you answer the newest reply (swiping it costs nothing)</span></label>
+            <label>Let the newest this many messages settle first (0 = off)<input class="text_pole" type="number" min="0" max="60" data-chr="buffer"></label>
+            <small>Nothing from them is remembered yet: they're still in the story model's view, and a swipe, edit or delete there leaves no trace. This includes milestones from the tracker.</small>
+            <label class="checkbox_label"><input type="checkbox" data-chr="holdBack"><span>With no settling: wait until you answer the newest reply</span></label>
             <label class="checkbox_label"><input type="checkbox" data-chr="scenes"><span>Write a short history when a scene ends</span></label>
             <label>A time jump of this many in-story minutes starts a new scene<input class="text_pole" type="number" min="15" max="1440" data-chr="sceneGap"></label>
             <label class="checkbox_label"><input type="checkbox" data-chr="relativeTimes"><span>Show "yesterday", "3 days ago", "in 2 days" next to dates (counted from the tracker's current time)</span></label>
+            <label class="checkbox_label"><input type="checkbox" data-chr="timelineCheck"><span>After each reading, merge timeline entries about the same moment</span></label>
+            <label class="checkbox_label"><input type="checkbox" data-chr="threadCheck"><span>After each reading, check the open threads (close what's settled, merge duplicates)</span></label>
             <label class="checkbox_label"><input type="checkbox" data-chr="autoTidy"><span>Tidy up by itself when a list gets long (merge duplicates, drop trivia, shorten)</span></label>
             <label class="checkbox_label"><input type="checkbox" data-chr="trackerTimeline"><span>Tracker's Milestones field reads and adds to Chronicle's timeline</span></label>
             <label class="checkbox_label"><input type="checkbox" data-chr="takeOverBook"><span>When starting in a chat, move its milestone lorebook entry onto the timeline (the entry is switched off, not deleted)</span></label>
@@ -686,6 +765,7 @@ function addSettings() {
             <details><summary>Reading</summary>
                 <label>Characters of chat per request<input class="text_pole" type="number" min="3000" max="60000" step="1000" data-chr="budget"></label>
                 <label>Answer length (tokens)<input class="text_pole" type="number" min="500" max="16000" step="100" data-chr="tokens"></label>
+                <label>Temperature (low keeps it to what the messages say)<input class="text_pole" type="number" min="0" max="1.5" step="0.05" data-chr="temperature"></label>
                 <label>Split a scene after this many messages<input class="text_pole" type="number" min="6" max="200" data-chr="sceneMax"></label>
             </details>
         </div></div>`;
@@ -707,6 +787,7 @@ function addSettings() {
     $r.find('.inline-drawer-toggle').on('click', () => { $('#chr_profile').html(profileOpts()).val(cfg().profile); renderSettingsStatus(); });
     $('#chr_open').on('click', () => openPanel());
     $('#chr_open_win').on('click', () => openPanel({ mode: 'float' }));
+    $('#chr_open_dock').on('click', () => openPanel({ mode: 'dock' }));
     renderSettingsStatus();
 }
 
