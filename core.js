@@ -64,8 +64,9 @@ export function ownershipForStory(ownership) {
 export function emptyState() {
     return {
         v: 2, chatId: null, chapterN: null, startKey: null, startedAt: null,
-        nextId: { m: 1, t: 1, e: 1, s: 1 },
+        nextId: { m: 1, t: 1, e: 1, s: 1, b: 1 },
         done: {}, breaks: {},
+        bundles: [], // 1.12: { id, title, keys, pin }; the details are memories with `bundle`
         memories: [], threads: [], timeline: [], scenes: [],
         held: [], // tracker milestones for messages that are still settling (see holdReported)
         lastRun: null, lastError: null, imported: [],
@@ -77,9 +78,16 @@ export function normalizeState(st) {
     // fills in place, so every holder of the object sees the same state
     const out = st && typeof st === 'object' ? st : {};
     for (const [k, v] of Object.entries(emptyState())) if (!(k in out)) out[k] = v;
-    out.nextId = Object.assign({ m: 1, t: 1, e: 1, s: 1 }, out.nextId);
+    out.nextId = Object.assign({ m: 1, t: 1, e: 1, s: 1, b: 1 }, out.nextId);
     for (const k of ['done', 'breaks']) if (!out[k] || typeof out[k] !== 'object' || Array.isArray(out[k])) out[k] = {};
-    for (const k of ['memories', 'threads', 'timeline', 'scenes', 'imported', 'held']) if (!Array.isArray(out[k])) out[k] = [];
+    for (const k of ['memories', 'threads', 'timeline', 'scenes', 'imported', 'held', 'bundles']) if (!Array.isArray(out[k])) out[k] = [];
+    const bids = new Set(out.bundles.map((b) => b.id));
+    for (const m of out.memories) if (m.bundle && !bids.has(m.bundle)) delete m.bundle;
+    // 1.10.1: a list shape copied into the text ("due Monday… | …") is cut off where it's already stored
+    for (const x of [...out.threads, ...out.memories]) {
+        const cur = x?.v?.[x.v.length - 1];
+        if (cur && typeof cur.text === 'string' && cur.text.includes('|')) cur.text = stripEcho(cur.text, { title: x.title, about: x.about }) || cur.text;
+    }
     if ((out.v || 1) < 2) {
         // v2: timeline entries lose the date pasted into their text (kept as the time when it's the better one)
         for (const e of out.timeline) {
@@ -206,7 +214,7 @@ export function storyClock(info) {
 
 /** The chat as Chronicle reads it: one entry per message, with its key, tracker time and place. */
 export function readChat(chat, userName = 'User') {
-    return storyClock((chat || []).map((m, i) => {
+    return fillPresence(storyClock((chat || []).map((m, i) => {
         const t = m?.tracker && typeof m.tracker === 'object' ? m.tracker : {};
         const text = String(m?.mes ?? '');
         return {
@@ -218,10 +226,11 @@ export function readChat(chat, userName = 'User') {
             time: clean(t.Time ?? t.time),
             date: Date.parse(m?.send_date) || null,
             place: clean(t.Location ?? t.location),
+            here: presentIn(t),
             elapsedText: typeof t.TimeElapsed === 'string' ? t.TimeElapsed : '',
             elapsed: parseElapsed(t.TimeElapsed),
         };
-    }));
+    })));
 }
 /** The running-clock time of a message (by its key), or null. */
 export const absOfKey = (info, k) => (k == null ? null : info.find((x) => x.key === k)?.abs ?? null);
@@ -254,7 +263,7 @@ export function reconcile(st, liveKeys) {
         const before = t.v.length;
         t.v = t.v.filter((x) => ok(x.k));
         if (t.v.length !== before) changed++;
-        if (t.status === 'closed' && !ok(t.closeK)) { t.status = 'open'; t.resolution = ''; t.closed = ''; t.closeK = null; changed++; }
+        if (t.status === 'closed' && !ok(t.closeK)) { t.status = 'open'; t.resolution = ''; t.closed = ''; t.closeK = null; delete t.merged; changed++; }
         return t.v.length > 0;
     });
     const tl = st.timeline.length;
@@ -263,6 +272,16 @@ export function reconcile(st, liveKeys) {
     const sc = st.scenes.length;
     st.scenes = st.scenes.filter((s) => s.settled || (s.keys || []).every((k) => live.has(k)));
     changed += sc - st.scenes.length;
+
+    // 1.11: what someone was told (or missed) in a message that's gone goes too
+    for (const x of [...st.memories, ...st.threads, ...st.timeline, ...st.scenes]) for (const f of ['told', 'missed']) {
+        if (!Array.isArray(x[f])) continue;
+        const n = x[f].length;
+        x[f] = x[f].filter((y) => ok(y.k));
+        changed += n - x[f].length;
+        if (!x[f].length) delete x[f];
+    }
+    for (const k of Object.keys(st.whoDone || {})) if (!live.has(k)) delete st.whoDone[k];
 
     const hd = st.held.length;
     st.held = st.held.filter((h) => live.has(h.k));
@@ -280,6 +299,7 @@ export function settleAll(st) {
     for (const t of st.threads) { for (const x of t.v) x.k = null; if (t.closeK) t.closeK = null; }
     for (const e of st.timeline) e.k = null;
     for (const s of st.scenes) s.settled = true;
+    for (const x of [...st.memories, ...st.threads, ...st.timeline, ...st.scenes]) for (const y of [...(x.told || []), ...(x.missed || [])]) y.k = null;
 }
 
 // ─────────────────────────────── what still needs reading ───────────────────────────────
@@ -315,26 +335,35 @@ export function settlingKeys(info, buffer = 0) {
  * The next stretch of chat to send: a little already-read context, then unread messages, up to `budget`
  * characters. Message numbers are the chat's own (#0 is the greeting).
  */
-export function buildBatch(info, st, { holdBack = true, buffer = 0, budget = 14000, context = 2, perMessage = 4000 } = {}) {
+export function buildBatch(info, st, { holdBack = true, buffer = 0, budget = 14000, context = 2, perMessage = 9000, perContext = 1500 } = {}) {
     const pending = new Set(pendingIndices(info, st, holdBack, buffer));
     if (!pending.size) return null;
     const usable = info.filter((x) => x.usable);
-    const first = usable.findIndex((x) => pending.has(x.i));
     const out = [], newKeys = [], byNum = {};
-    let used = 0;
-    for (let j = Math.max(0, first - context); j < usable.length; j++) {
-        const x = usable[j];
-        const isNew = pending.has(x.i);
-        if (j >= first && !isNew && !pending.size) break;
-        const body = x.text.length > perMessage ? `${x.text.slice(0, perMessage)} […]` : x.text;
-        const head = `#${x.i} · ${x.name}${x.time ? ` · ${x.time}` : ''}${x.place ? ` · ${x.place}` : ''}${isNew ? '' : ' · (context, already recorded)'}`;
-        const piece = `${head}\n${body}`;
-        if (isNew && newKeys.length && used + piece.length > budget) break;
-        out.push(piece);
-        used += piece.length;
-        byNum[x.i] = x.key;
-        if (isNew) { newKeys.push(x.key); pending.delete(x.i); }
-        if (j > first && !pending.size) break;
+    const pieceOf = (x, isNew) => {
+        // 1.10.1: a new message is read whole (long replies used to lose everything after 4000 characters);
+        // a context message only needs its end, the part leading into the new ones
+        const body = isNew
+            ? (x.text.length > perMessage ? `${x.text.slice(0, perMessage)} […]` : x.text)
+            : (x.text.length > perContext ? `[…] ${x.text.slice(-perContext)}` : x.text);
+        return `#${x.i} · ${x.name}${x.time ? ` · ${x.time}` : ''}${x.place ? ` · ${x.place}` : ''}${isNew ? '' : ' · (context, already recorded)'}\n${body}`;
+    };
+    // 1.11.1: each unread message brings at most `context` messages before it. An edit far back leaves one unread
+    // message there; everything between it and the next unread one used to be sent along, whatever its size.
+    let used = 0, lastJ = -1;
+    for (let j = 0; j < usable.length; j++) {
+        if (!pending.has(usable[j].i)) continue;
+        const from = Math.max(lastJ + 1, j - context);
+        const group = usable.slice(from, j + 1).map((x) => ({ x, isNew: x.i === usable[j].i }));
+        const pieces = group.map((g) => pieceOf(g.x, g.isNew));
+        const size = pieces.reduce((n, p) => n + p.length, 0);
+        if (newKeys.length && used + size > budget) break;
+        if (lastJ >= 0 && from > lastJ + 1) out.push(`[… #${usable[lastJ + 1].i}–#${usable[from - 1].i} left out: already recorded …]`);
+        out.push(...pieces);
+        for (const g of group) byNum[g.x.i] = g.x.key;
+        newKeys.push(usable[j].key);
+        used += size;
+        lastJ = j;
     }
     if (!newKeys.length) return null;
     const nums = Object.keys(byNum).map(Number);
@@ -378,6 +407,203 @@ export function recallFor(st, text, max = 12, skip = ALWAYS) {
         if (s >= 3 || (s > 0 && m.imp >= 2)) scored.push({ m, s: s + (m.imp || 1) });
     }
     return scored.sort((a, b) => b.s - a.s).slice(0, max).map((x) => x.m);
+}
+
+/** A word's plain form, near enough to match "claws" with "claw". */
+const stemOf = (w) => w.replace(/['’]s$/, '').replace(/(?<=\p{L}{3})(?<!s)s$/u, '');
+// words any message has: sharing them means nothing
+const PLAIN = new Set('noted note looked look looking year name someone something held hold stand standing remain away hand door front back once never ever still even way man woman people person time day night morning evening took take came come went going made make put set turned turn asked told said know known knew thing place house room home whether while until upon rather almost already another against toward two three four five first last long little left right old new'.split(' '));
+const stems = (s) => new Set([...words(s)].map(stemOf).filter((w) => w.length > 2 && !PLAIN.has(w)));
+
+/**
+ * 1.11: the small memories worth sending for `text` (recent messages). A match counts for more the rarer it is:
+ * the main characters' names are in most memories and in every message, so on their own they bring back nothing,
+ * while a name, keyword or pair of words few memories share does. Newer and more important ones win ties, close
+ * repeats of one already picked count for less, and the list ends where the matches get weak instead of being filled up.
+ */
+export function pickUnits(st, text, max = 12, skip = ALWAYS) {
+    // 1.12: a bundle is one thing: its details are looked at together, take one place, and come back together
+    const pinnedB = new Set((st.bundles || []).filter((b) => b.pin).map((b) => b.id));
+    const docs = [], byB = new Map();
+    for (const m of activeMemories(st)) {
+        if ((skip && skip(m)) || (skip && pinnedB.has(m.bundle))) continue;
+        const b = m.bundle ? bundleOf(st, m) : null;
+        if (!b) { docs.push({ m, ms: [m], imp: m.imp || 1 }); continue; }
+        let u = byB.get(b.id);
+        if (!u) { u = { b, ms: [], imp: 1 }; byB.set(b.id, u); docs.push(u); }
+        u.ms.push(m); u.imp = Math.max(u.imp, m.imp || 1);
+    }
+    const N = docs.length;
+    if (!N || !(max > 0)) return [];
+    const q = stems(text);
+    const toks = docs.map((d) => stems([d.b?.title || '', ...d.ms.map(current)].join(' ')));
+    const df = new Map(), pf = new Map();
+    for (const d of toks) for (const w of d) df.set(w, (df.get(w) || 0) + 1);
+    const phrases = docs.map((d) => [...new Set([...(d.b ? [bundleCore(d.b), ...(d.b.keys || [])] : []), ...d.ms.flatMap((m) => [...(m.about || []), ...(m.keys || [])])].map((x) => String(x).toLowerCase().trim()).filter(Boolean))]);
+    // how many memories a name or keyword belongs to: filed under it, or (one word) saying it
+    for (const p of new Set(phrases.flat())) pf.set(p, docs.filter((m, i) => phrases[i].includes(p) || toks[i].has(stemOf(p))).length);
+    const idf = (n) => Math.log(1 + N / Math.max(1, n));
+    const rareName = Math.max(2, N * 0.2), rareWord = Math.max(2, N * 0.1);
+    const hit = new Map();
+    const said = (p) => { if (!hit.has(p)) hit.set(p, mentions(text, p)); return hit.get(p); };
+    const nameWords = new Set(docs.flatMap((d) => d.ms.flatMap((m) => (m.about || []).flatMap((x) => [...stems(x)]))));
+    // what a bundle is about, in single words: those of its name and keywords, and the ones several details share
+    const people = new Set(docs.flatMap((d) => d.ms.flatMap((m) => (m.about || []).filter(isName).flatMap((x) => [...stems(x)]))));
+    const subject = (d) => {
+        const c = new Map();
+        for (const m of d.ms) for (const w of stems([current(m), ...(m.keys || [])].join(' '))) c.set(w, (c.get(w) || 0) + 1);
+        const min = Math.max(d.ms.length > 5 ? 3 : 2, d.ms.length * 0.25);
+        return new Set([...stems([d.b.title, ...(d.b.keys || [])].join(' ')), ...[...c].filter(([, n]) => n >= min).map(([w]) => w)].filter((w) => w.length > 3 && !people.has(w)));
+    };
+    const rows = docs.map((m, i) => {
+        let wd = 0, strong = false, shared = 0;
+        const hits = [];
+        let rare = 0;
+        for (const p of phrases[i]) if (said(p)) { hits.push(idf(pf.get(p))); if (pf.get(p) <= rareName) rare++; }
+        // one detail's keyword isn't enough to bring a whole bundle back: its own name or keywords are, or several of the details'
+        strong = m.b ? rare >= 3 || [bundleCore(m.b), ...(m.b.keys || [])].some((p) => p && said(p.toLowerCase())) : rare > 0;
+        // a bundle has many keywords: only its best few count, so size alone doesn't win
+        const ph = hits.sort((x, y) => y - x).slice(0, 4).reduce((x, y) => x + y, 0);
+        for (const w of toks[i]) if (q.has(w) && !nameWords.has(w)) { wd += idf(df.get(w)); if (df.get(w) <= rareWord) shared++; }
+        return { m, i, ph, wd: wd / Math.sqrt(Math.max(6, toks[i].size)), ok: strong || (m.b ? [...subject(m)].filter((w) => q.has(w)).length >= 2 : shared >= 4) };
+    }).filter((x) => x.ok);
+    if (!rows.length) return [];
+    const P = Math.max(...rows.map((x) => x.ph)) || 1, W = Math.max(...rows.map((x) => x.wd)) || 1;
+    for (const x of rows) {
+        x.base = x.ph / P + 0.8 * (x.wd / W);
+        x.s = x.base + 0.15 * (x.m.imp - 1) + 0.25 * Math.pow(0.5, (N - 1 - x.i) / 25);
+    }
+    const top = Math.max(...rows.map((x) => x.base));
+    const left = rows.filter((x) => x.base >= top * 0.35), out = [];
+    while (left.length && out.length < max) {
+        let best = null, bs = -Infinity;
+        for (const x of left) {
+            const near = out.reduce((n, y) => Math.max(n, overlap(toks[x.i], toks[y.i])), 0);
+            const v = x.s - 0.6 * near;
+            if (v > bs) { bs = v; best = x; }
+        }
+        left.splice(left.indexOf(best), 1);
+        out.push(best);
+    }
+    return out.map((x) => x.m);
+}
+/** The same, as a flat list of memories. */
+export const pickFor = (st, text, max = 12, skip = ALWAYS) => pickUnits(st, text, max, skip).flatMap((u) => u.ms);
+
+// ─────────────────────────────── bundles (1.12) ───────────────────────────────
+// Several memories that are really one thing (the terms of one contract). A bundle is a title and some keywords;
+// its details stay memories of their own (`m.bundle`), so each keeps its versions, its message and who knows it.
+
+/** Relationships and promises have their own place in the prompt, one line each: they stay out of bundles. */
+export const canBundle = (m) => !!m && !m.retired && m.type !== 'relationship' && m.type !== 'promise';
+export const bundleOf = (st, m) => (m?.bundle ? (st.bundles || []).find((b) => b.id === m.bundle) || null : null);
+export const bundleParts = (st, b) => activeMemories(st).filter((m) => m.bundle === b.id);
+const bundleCore = (b) => String(b.title || '').replace(/^(the|a|an)\s+/i, '').trim();
+
+export function addBundle(st, { title, keys = [], ids = [] }) {
+    const t = str(title, 80);
+    if (!t) return null;
+    const b = { id: newId(st, 'b'), title: t, keys: names(keys).slice(0, 6), created: Date.now(), updated: Date.now() };
+    st.bundles.push(b);
+    fileInto(st, b.id, ids);
+    return b;
+}
+/** Puts memories into a bundle (`id` null takes them out). @returns how many moved */
+export function fileInto(st, id, ids) {
+    const b = id ? st.bundles.find((x) => x.id === id) : null;
+    let n = 0;
+    for (const m of st.memories) {
+        if (!ids.includes(m.id) || (id && (!b || !canBundle(m))) || (m.bundle || null) === (id || null)) continue;
+        if (id) m.bundle = id; else delete m.bundle;
+        n++;
+    }
+    if (b && n) b.updated = Date.now();
+    return n;
+}
+/** 1.12.1: a copy with the current wording and who knows it, but no message of its own; it stands right after the original. */
+export function duplicateMemory(st, m) {
+    const k = knowersOf(m, []), now = Date.now();
+    const copy = {
+        id: newId(st, 'm'), origin: 'manual', type: m.type, about: [...(m.about || [])], keys: [...(m.keys || [])], imp: m.imp || 1,
+        when: m.when || '', at: m.at ?? null, msg: null, ...(m.bundle ? { bundle: m.bundle } : {}),
+        ...(Array.isArray(m.whoHand) ? { whoHand: [...m.whoHand] } : {}),
+        v: [{ text: current(m), k: null, ...(k ? { p: [...k], pf: 1 } : {}) }], created: now, updated: now,
+    };
+    st.memories.splice(st.memories.indexOf(m) + 1, 0, copy);
+    return copy;
+}
+/** The details go back to being separate memories. */
+export function unbundle(st, id) {
+    for (const m of st.memories) if (m.bundle === id) delete m.bundle;
+    st.bundles = st.bundles.filter((b) => b.id !== id);
+}
+/** A new memory that names a bundle's subject outright belongs to it, also when the reader didn't say so. */
+function bundleNamed(st, text) {
+    return (st.bundles || []).find((b) => [bundleCore(b), ...(b.keys || [])].some((p) => /\s/.test(p.trim()) && mentions(text, p))) || null;
+}
+/** One detail said twice: the first stays, the repeat is retired, and whoever knew either knows it. */
+export function foldRepeat(st, keepId, dropId) {
+    const a = activeMemories(st).find((m) => m.id === keepId), d = activeMemories(st).find((m) => m.id === dropId);
+    if (!a || !d || a === d || d.pin) return false;
+    const ka = knowersOf(a, []), kd = knowersOf(d, []);
+    if (!Array.isArray(a.whoHand) && ka && kd) {
+        const cur = a.v[a.v.length - 1];
+        cur.p = unionWho(ka, kd); cur.pf = 1;
+    }
+    a.keys = names([...(a.keys || []), ...(d.keys || [])]);
+    a.imp = Math.max(a.imp || 1, d.imp || 1);
+    Object.assign(d, { retired: true, tidied: 'merged', mergedInto: a.id, updated: Date.now() });
+    a.updated = Date.now();
+    return true;
+}
+
+/** Asks which loose memories are really details of one thing. */
+export function bundleRequest(st, { user, char, max = 160 } = {}) {
+    const loose = activeMemories(st).filter((m) => canBundle(m) && !m.bundle).slice(-max);
+    const list = loose.map((m) => `${m.id} | ${m.type} | ${(m.about || []).join(', ')} | ${current(m)}`).join('\n');
+    const have = st.bundles.map((b) => `${b.id} | ${b.title}\n${bundleParts(st, b).map((m) => `  - ${m.id} | ${current(m)}`).join('\n')}`).join('\n');
+    const system = `You organize the memory notes of a long roleplay between ${user} (played by the user) and ${char} (played by the AI). Some notes are really details of ONE specific thing, split over several lines. Find those groups, so they can be kept together under one title.
+
+A good group is one concrete subject: the terms of one contract, one person's powers and how they work, the rules of one institution, what is known about one house, one plan and its parts.
+- At least 3 notes per group. Every note in it must be a detail OF that subject, not just mention it or involve the same people.
+- NOT a group: "facts about ${char}", a whole character, a relationship, a day, a scene, "miscellaneous", or notes that only share a name.
+- A note goes in one group at most. Leave out every note you're unsure about; most notes belong to no group.
+- "title": 2 to 5 plain words naming the subject ("The marriage contract"). "keys": 1 to 4 short phrases the story uses for it.
+- "repeats": pairs in the group that say the same thing twice, the better note first. Only true repeats.
+- Notes that belong to an existing bundle: give its id as "into" (any number of notes) and leave out the title.
+Change no wording. Finding no group is a fine answer.
+
+Return ONLY JSON: {"bundles": [{"title": "<subject>", "keys": ["<phrase>"], "ids": ["m3", "m9", "m12"], "repeats": [["m3", "m12"]]}, {"into": "b1", "ids": ["m20"], "repeats": []}]}`;
+    return { loose, messages: [{ role: 'system', content: system }, { role: 'user', content: `${have ? `# Existing bundles\n${have}\n\n` : ''}# Notes\n${list}\n\nReturn only the JSON object.` }] };
+}
+/** The usable proposals from the answer, or null when it can't be read. `cast`: names that can't be a subject by themselves. */
+export function readBundles(st, data, loose, cast = []) {
+    if (!data || typeof data !== 'object' || !Array.isArray(data.bundles)) return null;
+    const free = new Set(loose.map((m) => m.id)), out = [];
+    for (const g of data.bundles) {
+        const into = st.bundles.find((b) => b.id === g?.into) || null;
+        const title = into ? into.title : str(g?.title, 80);
+        if (!title || (!into && cast.some((n) => sameWho(n, title)))) continue;
+        const ids = [...new Set(asList(g.ids).map(String))].filter((id) => free.has(id));
+        if (ids.length < (into ? 1 : 3)) continue;
+        ids.forEach((id) => free.delete(id));
+        const inGroup = new Set([...ids, ...(into ? bundleParts(st, into).map((m) => m.id) : [])]), gone = new Set(), repeats = [];
+        for (const p of asList(g.repeats)) {
+            const [a, d] = asList(p).map(String);
+            // only a new note can be the repeat, and never one that something else was folded into
+            if (!inGroup.has(a) || !ids.includes(d) || a === d || gone.has(a) || gone.has(d) || repeats.some((x) => x.keep === d)) continue;
+            gone.add(d); repeats.push({ keep: a, drop: d });
+        }
+        out.push({ into: into?.id || null, title, keys: names(g.keys).slice(0, 4), ids, repeats });
+    }
+    return out;
+}
+
+/** A bundle's lines for the prompt; one shared "known by" goes on the title instead of on every line. */
+function bundleLines(b, ms, cast) {
+    const tags = ms.map((m) => (cast ? whoTag(m, cast) : ''));
+    const same = tags.every((t) => t === tags[0]);
+    return [`- ${b.title}${same ? tags[0] : ''}:`, ...ms.map((m, i) => `  - ${current(m)}${same ? '' : tags[i]}`)];
 }
 
 // ─────────────────────────────── the reading request ───────────────────────────────
@@ -438,7 +664,7 @@ export function applyThreadCheck(st, data, k = null, when = '') {
         const action = String(x.action || '').toLowerCase();
         if (action === 'update') {
             const text = clampText(str(x.text, 2000), LIMITS.thread);
-            if (text && pushVersion(t, text, k)) { t.updated = now; r.updated++; }
+            if (text && pushVersion(t, stripEcho(text, { title: t.title }), k)) { t.updated = now; r.updated++; }
         }
     }
     for (const x of data.threads) {
@@ -452,6 +678,7 @@ export function applyThreadCheck(st, data, k = null, when = '') {
         } else if (action === 'merge') {
             const into = open.get(x.into);
             if (!into || into === t || into.status !== 'open') continue;
+            mergeWho(into, [into, t]);
             if (!into.due && t.due) Object.assign(into, { due: t.due, dueAt: t.dueAt });
             Object.assign(t, { status: 'closed', merged: into.id, resolution: `Merged into "${into.title}".`, closed: when, closeK: k, updated: now });
             r.merged++;
@@ -469,13 +696,116 @@ export function timelineCheckRequest(st, { user, char, n = 25 }) {
     const list = visibleTimeline(st).slice(-n).map((e) => `${e.id} | ${e.when || 'no date'} | ${e.event}`).join('\n');
     const system = `You look after the timeline of a long roleplay between ${user} (played by the user) and ${char} (played by the AI). Two sources add to it and often name the same development twice in different words.
 
-Find entries that are about the same moment or the same development (the same decision, the same challenge, the same first), however they're worded, and merge each such group into one entry: 3–12 words, past tense, no date in the text, with the most accurate time from the group copied exactly.
+Find entries that are about the same moment or the same development (the same decision, the same challenge, the same first), however they're worded, and merge each such group into one entry: 5–25 words, past tense, saying what it actually was (the terms of a deal, what was decided, what was revealed), not just that it happened, no date in the text, keeping every specific from the group, with the most accurate time from the group copied exactly.
 
 Leave everything else alone. Don't merge things that merely happened on the same day, and don't drop anything.
 
-Return ONLY JSON: {"merge": [{"ids": ["e12", "e15"], "event": "<3–12 words>", "when": "<one of the group's times>"}]}
+Return ONLY JSON: {"merge": [{"ids": ["e12", "e15"], "event": "<5–25 words>", "when": "<one of the group's times>"}]}
 Return {"merge": []} when there's nothing to merge.`;
     return [{ role: 'system', content: system }, { role: 'user', content: `# The newest timeline entries\n${list}\n\nReturn only the JSON object.` }];
+}
+
+/**
+ * 1.10.1: the memory check. A small local reader gets the doer of a deed wrong ("'You sang,' Loki said" filed as
+ * Loki singing) and files one moment twice (an event and a fact, or the timeline again). After each reading, a
+ * separate request sees only the memories that reading wrote, the messages they came from and what was already
+ * there, and fixes or drops them.
+ * `items` = [{ id, type, about, text, isNew }], `others` = lines of what was already recorded.
+ */
+export function memoryCheckRequest({ user, char, items, others, batch }) {
+    const list = items.map((m) => `${m.id} | ${m.type}${(m.about || []).length ? ` | about ${m.about.join(', ')}` : ''} | ${m.text}`).join('\n');
+    const system = `You check the memory notes of a long roleplay between ${user} (played by the user) and ${char} (played by the AI). Another reader just wrote the notes under "To check" from the messages below. It often gets the doer wrong and writes the same thing twice. Check each note against the messages:
+
+- Who did it? The note must name the one who acted, not the one who speaks about it. In '"You sang all night," Loki said' it was the listener who sang, not Loki. Look through every message for where it actually happened.
+- Did it happen? Something only suggested, offered, planned or joked about is not a done thing.
+- Is it already recorded? If it says the same as anything under "Already recorded" (another memory, a timeline entry or an open thread), even in other words or as another type (an event and a fact about the same moment), it's a duplicate. Two notes under "To check" about the same moment are duplicates of each other: keep the better one.
+
+For each note give one action:
+- "ok": correct and new.
+- "fix": the right facts are in the messages but the note gets them wrong. Give "text": the corrected note, one sentence, no date in it.
+- "drop": a duplicate (give "dupOf": the id or line it repeats), or not supported by the messages at all.
+
+Return ONLY JSON: {"check": [{"id": "m24", "action": "fix", "text": "<corrected note>"}, {"id": "m12", "action": "drop", "dupOf": "m11"}, {"id": "m9", "action": "ok"}]}`;
+    return [{ role: 'system', content: system }, { role: 'user', content: `# Already recorded\n${others || '(nothing yet)'}\n\n# To check\n${list}\n\n# The messages\n${batch}\n\nReturn only the JSON object.` }];
+}
+
+/** What a memory check sees as already recorded: other memories about the same people, recent timeline, open threads. */
+export function memoryCheckContext(st, items, { timeline = 15 } = {}) {
+    const ids = new Set(items.map((m) => m.id));
+    const names = new Set(items.flatMap((m) => lowerAll(m.about)));
+    const mems = activeMemories(st).filter((m) => !ids.has(m.id) && (!(m.about || []).length || lowerAll(m.about).some((a) => names.has(a)) || ALWAYS(m)));
+    const lines = mems.slice(-60).map((m) => `${m.id} | ${m.type} | ${current(m)}`);
+    lines.push(...visibleTimeline(st).slice(-timeline).map((e) => `${e.id} | timeline | ${e.event}`));
+    lines.push(...openThreads(st).map((t) => `${t.id} | open thread | ${t.title}: ${current(t)}`));
+    return lines.join('\n');
+}
+
+/**
+ * Applies a memory check. `touched`: Map id → { isNew, before } (versions before the reading).
+ * A dropped new memory is removed; a dropped update goes back to what it said before; a fix becomes the
+ * current wording. Pinned memories and ones not written by this reading are left alone.
+ */
+export function applyMemoryCheck(st, data, touched) {
+    if (!data || !Array.isArray(data.check)) return null;
+    const r = { fixed: 0, dropped: 0 };
+    for (const x of data.check) {
+        const t = touched.get(String(x?.id || ''));
+        const m = t && st.memories.find((y) => y.id === x.id);
+        if (!m || m.pin || m.retired) continue;
+        const action = String(x.action || '').toLowerCase();
+        if (action === 'fix') {
+            const text = clampText(stripEcho(str(x.text, 600), { about: m.about }), m.type === 'relationship' ? LIMITS.relationship : LIMITS.memory);
+            if (!text || text === current(m)) continue;
+            // the fixed wording replaces the reader's (same message), so an undo goes back past both
+            m.v[m.v.length - 1] = { ...m.v[m.v.length - 1], text };
+            m.checked = 'fixed'; m.updated = Date.now(); r.fixed++;
+        } else if (action === 'drop') {
+            if (t.isNew) { st.memories.splice(st.memories.indexOf(m), 1); r.dropped++; }
+            else {
+                if (m.v.length > t.before) m.v.length = Math.max(1, t.before);
+                if (t.wasRetired) m.retired = true; // a revived one goes back to retired
+                m.updated = Date.now(); r.dropped++;
+            }
+        }
+    }
+    return r;
+}
+
+/**
+ * 1.10.3: timeline details. Entries (mostly the Tracker's Milestones) say that something happened ("Loki agrees to
+ * Tony's workshop terms") but not what. While the messages they came from are still in the chat, a small request
+ * rewrites them with the substance. `entries` = timeline entries, `messages` = those messages as text.
+ */
+export function timelineDetailRequest({ user, char, entries, messages }) {
+    const list = entries.map((e) => `${e.id} | ${e.when || 'no date'} | ${e.event}`).join('\n');
+    const system = `You add the details to timeline entries of a long roleplay between ${user} (played by the user) and ${char} (played by the AI). Each entry below says THAT something happened; the messages say WHAT. Long after these messages are gone, the entry is all that's left, so rewrite each one to carry the substance:
+
+- A deal or agreement: who agreed to what, the terms, any date ("Loki agreed to meet Tony in the workshop on Wednesday to review press coverage of Evie's upbringing").
+- A confession, secret or revelation: what it actually was.
+- A decision, plan, gift, message or news: what exactly, from or to whom.
+
+5–25 words, past tense, names instead of pronouns, no date in the text. Use only what the messages say; if they don't show more than the entry already says, leave that entry out.
+
+Return ONLY JSON: {"detail": [{"id": "e43", "event": "<5–25 words>"}]}`;
+    return [{ role: 'system', content: system }, { role: 'user', content: `# Timeline entries\n${list}\n\n# The messages they came from\n${messages}\n\nReturn only the JSON object.` }];
+}
+/** Visible timeline entries still waiting for their details (and not written by hand). `keys`: only from these messages. */
+export function detailTargets(st, keys = null) {
+    return visibleTimeline(st).filter((e) => !e.detailed && e.origin !== 'manual' && e.k && (!keys || keys.has(e.k)));
+}
+/** Applies timeline details. `ids`: the entries that were asked about (all of them count as checked). */
+export function applyTimelineDetail(st, data, ids) {
+    if (!data || !Array.isArray(data.detail)) return null;
+    const pool = new Map(st.timeline.filter((e) => ids.includes(e.id)).map((e) => [e.id, e]));
+    let n = 0;
+    for (const x of data.detail) {
+        const e = pool.get(String(x?.id || ''));
+        if (!e || e.origin === 'manual') continue;
+        const text = clampText(stripEcho(splitLeadingWhen(str(x.event, 400)).text), LIMITS.event);
+        if (text && text.length > e.event.length * 0.8 && text !== e.event) { e.short = e.short || e.event; e.event = text; n++; }
+    }
+    for (const e of pool.values()) e.detailed = true;
+    return { detailed: n };
 }
 
 /** Applies a timeline check: each group becomes its first entry, the rest are hidden (shown again from the Timeline). */
@@ -494,6 +824,7 @@ export function applyTimelineCheck(st, data) {
         const when = String(g.when || '');
         const src = group.find((e) => e.when === when);
         if (src && src !== main) Object.assign(main, { when: src.when, ...(src.at != null ? { at: src.at } : {}) });
+        mergeWho(main, group);
         for (const e of group) if (e !== main) { Object.assign(e, { hidden: true, tidied: 'merged', mergedInto: main.id }); pool.delete(e.id); merged++; }
     }
     if (merged) st.timeline = sortTimeline(st.timeline);
@@ -506,8 +837,12 @@ export function knownBlock(st, batchText, maxRecall = 40, nowAt = null) {
     const act = activeMemories(st);
     const always = act.filter(ALWAYS);
     const recall = recallFor(st, batchText, maxRecall);
-    const fmt = (m) => `${m.id} [${m.type}] ${(m.about || []).join(', ')}${m.keys?.length ? ` (keys: ${m.keys.join(', ')})` : ''}: ${current(m)}`;
+    // a bundle that comes up is shown whole, so its details get updated instead of repeated
+    const hot = new Set(recall.map((m) => m.bundle).filter(Boolean));
+    for (const m of act) if (hot.has(m.bundle) && !recall.includes(m) && !always.includes(m)) recall.push(m);
+    const fmt = (m) => `${m.id} [${m.type}]${m.bundle ? ` {${m.bundle}}` : ''} ${(m.about || []).join(', ')}${m.keys?.length ? ` (keys: ${m.keys.join(', ')})` : ''}: ${current(m)}`;
     if (always.length || recall.length) lines.push('## Memories', ...always.map(fmt), ...recall.filter((m) => !always.includes(m)).map(fmt));
+    if (st.bundles?.length) lines.push('', '## Bundles (memories marked {b…} are details of one subject)', ...st.bundles.map((b) => `${b.id} ${b.title}`), 'A new detail of one of these subjects: add it as its own memory with "bundle": "<id>" on it. A detail that changed: update that memory by its id. Anything that isn\'t a detail of the subject itself gets no "bundle".');
     const open = st.threads.filter((t) => t.status === 'open');
     const late = (t) => nowAt != null && t.dueAt != null && nowAt > t.dueAt + 60;
     if (open.length) lines.push('', '## Open threads (close the ones the new messages settle)', ...open.map((t) => `${t.id} ${t.title}${t.due ? ` (due ${t.due})` : ''}${late(t) ? ' [PAST DUE: if it happened, was done or was dropped, close it]' : ''}: ${current(t)}`));
@@ -533,7 +868,7 @@ Return ONLY a JSON object, no commentary:
     {"op": "update", "id": "<existing id>", "text": "<the full new version>", "due": "<only if it changed>", "msg": <n>},
     {"op": "close", "id": "<existing id>", "resolution": "<how it ended>", "msg": <n>}
   ],
-  "timeline": [{"event": "<3–12 words, past tense>", "msg": <n>}],
+  "timeline": [{"event": "<5–25 words, past tense, with the specifics>", "msg": <n>}],
   "scene_breaks": [<message numbers that start a new scene>]
 }
 Leave any list empty when nothing applies. Most batches add only a few things.
@@ -555,6 +890,8 @@ Rules:
 - Skip descriptive color: smells, decor, food, how a room looks, gestures, outfits, moods of the moment.
 - Record only what the messages actually say. No guesses, no interpretation of feelings that weren't shown.
 - Something only suggested, offered, planned, imagined or joked about did not happen: record it as that ("Loki suggested…"), or as a thread, never as a done event, gift or fact.
+- Name the one who DID it, not the one who talks about it. In dialogue, '"You sang all night," Loki said to Thor' means Thor sang. When a message only mentions something done earlier, check who did it before writing it down.
+- An event is one moment; a fact is something that stays true. Never write the same moment as both, and don't add an event or fact that only repeats an existing memory, the timeline or an open thread in other words.
 - Small named things matter: the restaurant's name, the waiter's name, the title of the book. Record them.
 - Prefer "update" over "add" when an existing memory covers the same thing. Use the ids from "What's already recorded". Never add a duplicate, and never file the same thing under two types.
 - "about" uses the name the story calls them by (usually the first name). "keys" are 1–4 short words or names likely to appear when it becomes relevant again.
@@ -565,7 +902,7 @@ Rules:
 - Check every open thread against the new messages. Close it ("op": "close", with a one-line resolution) when it happened, was carried out, was called off, was answered, or stopped mattering. A scheduled event that takes place in these messages is closed, not updated.
 - Update a thread only when something about it changed. Never update one just to say nothing happened.
 - A thread's "due": when it's scheduled or due, if the story says (a dinner at 7, a holiday starting the 21st, "by Saturday"). Write it as a full date in the same format as the message times (e.g. "Saturday, December 21, 2024, 8:00 AM"), worked out from the message's own date. Leave it out when there's no date.
-- Timeline: only real turning points or firsts (first meeting, first kiss, a confession, a move, an injury, a big decision). At most one per batch, usually none. 3–12 words, no date in the text. Never add one that's already on the timeline.
+- Timeline: only real turning points or firsts (first meeting, first kiss, a confession, a move, an injury, a big decision). At most one per batch, usually none. 5–25 words, past tense, saying what it actually was (the terms of a deal, what was decided, what was revealed), not just that it happened ("Loki agreed to meet Tony in the workshop on Wednesday to review the press coverage", not "Loki agreed to Tony's terms"). No date in the text. Never add one that's already on the timeline.
 - scene_breaks: a message that clearly starts a new scene (a time skip, a move to a different place). Usually empty.
 - "msg" is the number of the message the information comes from. Only use numbers of NEW messages, never context ones.
 - Write plainly, with names instead of pronouns.`;
@@ -592,7 +929,7 @@ const asList = (v) => (Array.isArray(v) ? v : []);
 const str = (v, max = 600) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
 const names = (v) => [...new Set(asList(typeof v === 'string' ? [v] : v).map((x) => str(x, 60)).filter(Boolean))].slice(0, 6);
 
-export const LIMITS = { relationship: 320, memory: 220, event: 120, thread: 260, resolution: 200 };
+export const LIMITS = { relationship: 320, memory: 220, event: 200, thread: 260, resolution: 200 };
 
 /** Cuts to `max` characters at a sentence end if there is one, else at a word. */
 export function clampText(text, max) {
@@ -677,23 +1014,74 @@ export function unifyNames(st, extra = []) {
     return changed;
 }
 
-/** Same thing said twice: same type, shared subject, mostly the same words. */
-function duplicateOf(st, type, about, text) {
+/**
+ * Models sometimes copy the shape of the list they were shown into the text they write back
+ * ("t4 | due Monday… | Evie asked…", "Evie | importance 2 | …"). Leading pieces like that are cut off.
+ */
+export function stripEcho(text, { title = '', about = [] } = {}) {
+    let t = String(text ?? '').trim();
+    const extra = new Set([title, (about || []).join(', ')].map((x) => String(x || '').trim().toLowerCase()).filter(Boolean));
+    for (let n = 0; n < 5; n++) {
+        const m = t.match(/^([^|]{1,90})\|\s*/);
+        if (!m) break;
+        const head = m[1].trim(), low = head.toLowerCase();
+        const echo = /^[mtes]\d+$/i.test(head) || /^\(?due\b/i.test(head) || /^importance\s*\d$/i.test(head) || low === 'no date' || extra.has(low)
+            || /^(mon|tues|wednes|thurs|fri|satur|sun)day\b/i.test(head);
+        if (!echo || t.length - m[0].length < 8) break;
+        t = t.slice(m[0].length).trim();
+    }
+    return t.replace(/^\(?due [^)]*\)\s*[:\-–]\s*/i, '').trim();
+}
+
+/** A stored piece's lasting identity (ids can repeat across branches, so the creation time goes with it). */
+export const uidOf = (x) => `${x.id}@${x.created || 0}`;
+const lowerAll = (list) => (list || []).map((x) => String(x).toLowerCase());
+const shareName = (a, b) => { const B = new Set(lowerAll(b)); return lowerAll(a).some((x) => B.has(x)); };
+/** The words of a memory without the names it's about (names alone make every Loki-and-Evie memory look alike). */
+function plainWords(text, about) {
     const w = words(text);
-    return activeMemories(st).find((m) => {
-        const o = overlap(words(current(m)), w);
-        if (o >= 0.75) return true; // the same thing filed under another type
-        return m.type === type && o >= 0.6
-            && (!(m.about || []).length || !about.length || m.about.some((a) => about.some((b) => a.toLowerCase() === b.toLowerCase())));
-    });
+    for (const a of about || []) for (const x of words(a)) w.delete(x);
+    return w;
+}
+const NAMED = new Set(['person', 'group', 'place', 'object']);
+/** Does memory `m` say the same thing as a new one (type, about, plain words)? */
+function similar(m, type, about, w) {
+    const mw = plainWords(current(m), m.about);
+    if (Math.min(mw.size, w.size) < 2) return evNorm(current(m)) === evNorm([...w].join(' ')) && m.type === type;
+    const o = overlap(mw, w);
+    if (o >= 0.8) return true; // the same thing filed under another type
+    if (m.type !== type || o < 0.6) return false;
+    // a person, group, place or object is only the same when it's about the same one
+    if (NAMED.has(type)) return !!(m.about?.[0] && about[0] && m.about[0].toLowerCase() === about[0].toLowerCase());
+    return !(m.about || []).length || !about.length || shareName(m.about, about);
+}
+/** Same thing said twice: an active memory saying the same. */
+function duplicateOf(st, type, about, text) {
+    const w = plainWords(text, about);
+    return activeMemories(st).find((m) => similar(m, type, about, w));
+}
+/**
+ * A retired memory (here, or in the archive) saying what the reader is adding again: it's needed after all,
+ * so it comes back instead of a copy being added. `archived` = the archive's memories.
+ */
+export function retiredMatch(st, type, about, text, archived = []) {
+    const w = plainWords(text, about);
+    const live = new Set(st.memories.map(uidOf));
+    return st.memories.find((m) => m.retired && similar(m, type, about, w))
+        || archived.find((m) => !live.has(uidOf(m)) && similar(m, type, about, w)) || null;
+}
+/** Two relationship memories about the same pair: they share at least two names. */
+export const samePairOf = (a, b) => { const B = new Set(lowerAll(b)); return lowerAll(a).filter((x) => B.has(x)).length >= 2; };
+/** Drops the oldest version; the next one becomes permanent and keeps who was there for the dropped one (1.11). */
+function dropOldest(item) {
+    const old = item.v.shift(), next = item.v[0];
+    next.k = null;
+    if (old.p || next.p) next.p = unionWho(old.p, next.p);
 }
 function pushVersion(item, text, k, max = MAX_VERSIONS) {
     if (current(item) === text) return false;
     item.v.push({ text, k });
-    while (item.v.length > max) {
-        item.v.shift();
-        item.v[0].k = null; // the oldest kept version can't fall back any further, so it stays
-    }
+    while (item.v.length > max) dropOldest(item); // the oldest kept version can't fall back any further, so it stays
     return true;
 }
 
@@ -734,16 +1122,37 @@ export function applyReading(st, data, at) {
             const text = clampText(split.text, type === 'relationship' ? LIMITS.relationship : LIMITS.memory);
             if (!type || !text || adds >= lim.adds) continue;
             const about = canon(names(x.about));
-            const dup = duplicateOf(st, type, about, text);
-            if (dup) continue;
             if (type === 'relationship' && about.length >= 2) {
                 // one per pair: an "add" for a pair that already has one becomes an update
-                const same = activeMemories(st).find((m) => m.type === 'relationship' && about.every((a) => (m.about || []).some((b) => b.toLowerCase() === a.toLowerCase())));
+                const same = activeMemories(st).find((m) => m.type === 'relationship' && samePairOf(m.about, about));
                 if (same) { if (pushVersion(same, text, keyOf(x.msg))) { same.updated = now; r.updated++; } continue; }
             }
+            const dup = duplicateOf(st, type, about, text);
+            if (dup) {
+                // 1.11: said again in front of someone new: now they know it too
+                const k = keyOf(x.msg);
+                for (const n of at.hereOf?.(numOf(x.msg)) || []) if (knowersOf(dup) && !knows(dup, n)) addTold(dup, { n, k, how: 'heard' });
+                continue;
+            }
+            // retired (or archived) earlier and needed again: it comes back, with the new wording on top
+            const old = retiredMatch(st, type, about, text, at.archived || []);
+            if (old) {
+                let m = st.memories.find((y) => uidOf(y) === uidOf(old));
+                if (!m) {
+                    m = structuredClone(old);
+                    if (st.memories.some((y) => y.id === m.id)) m.id = newId(st, 'm');
+                    st.memories.push(m);
+                }
+                m.retired = false; delete m.tidied; delete m.mergedInto; m.revived = (m.revived || 0) + 1;
+                pushVersion(m, text, keyOf(x.msg));
+                m.updated = now;
+                adds++; r.revived = (r.revived || 0) + 1;
+                continue;
+            }
             adds++;
+            const into = canBundle({ type }) ? st.bundles.find((b) => b.id === String(x.bundle || '')) || bundleNamed(st, text) : null;
             st.memories.push({
-                id: newId(st, 'm'), type, about, keys: names(x.keys).slice(0, 4),
+                id: newId(st, 'm'), type, about, keys: names(x.keys).slice(0, 4), ...(into ? { bundle: into.id } : {}),
                 imp: [1, 2, 3].includes(Number(x.importance)) ? Number(x.importance) : 1,
                 when: pickWhen(split.when, at.timeOf(numOf(x.msg))) || str(x.when, 80),
                 at: atFor(pickWhen(split.when, at.timeOf(numOf(x.msg))), numOf(x.msg)),
@@ -775,7 +1184,7 @@ export function applyReading(st, data, at) {
             const t = st.threads.find((y) => y.id === x.id);
             const text = clampText(str(x.text, 2000), LIMITS.thread);
             if (t && x.due && str(x.due, 80) !== t.due) { t.due = str(x.due, 80); t.dueAt = atFor(t.due, numOf(x.msg)); t.updated = now; }
-            if (t && text && pushVersion(t, text, keyOf(x.msg))) { t.updated = now; r.updated++; }
+            if (t && text && pushVersion(t, stripEcho(text, { title: t.title }), keyOf(x.msg))) { t.updated = now; r.updated++; }
         } else if (op === 'close') {
             const t = st.threads.find((y) => y.id === x.id);
             if (t && t.status === 'open') {
@@ -975,16 +1384,24 @@ export function scenesToWrite(scenes, st) {
     return closed.filter((s) => s.keys.every((k) => st.done[k]) && !st.scenes.some((x) => x.keys?.[0] === s.keys[0] && x.keys?.[x.keys.length - 1] === s.keys[s.keys.length - 1]));
 }
 
-export function sceneRequest({ user, char, transcript, words: n = 90 }) {
+export function sceneRequest({ user, char, transcript, words: n = 160 }) {
     const system = `You write short scene histories for a long roleplay between ${user} (played by the user) and ${char} (played by the AI). A writer continuing the story will read them to remember what happened. Use only what the messages say. Don't add objects, gifts, vows or events that no message states outright, and don't turn what was only talked about, suggested or planned into something that happened; a wrong detail here gets repeated in the story.
 
 Return ONLY a JSON object:
-{"title": "<3–7 words>", "where": "<the place, short>", "summary": "<2–4 sentences, at most ${n} words: what happened, what changed between the characters, anything decided or revealed>"}`;
+{"title": "<3–7 words>", "where": "<the place, short>", "summary": "<3–6 sentences, at most ${n} words>", "gist": "<one sentence, at most 25 words: the one thing to remember about this scene>"}
+
+The summary is what remains once these messages are gone, so it must hold the substance, not just the topic:
+- An agreement or deal: what each side agreed to, the terms, any date.
+- A decision or plan: what exactly, who, when.
+- A secret, confession or revelation: what it actually was.
+- A gift, message, call or news: what it was, from whom, what it said.
+- Names of new people, places and things, and numbers that matter.
+Never write "they discussed their plans" or "a deal was struck" without saying which plans or what deal.`;
     return [{ role: 'system', content: system }, { role: 'user', content: `# The scene\n${transcript}\n\nReturn only the JSON object.` }];
 }
 
 /** The scene's messages as one transcript, trimmed from the middle if it's long. */
-export function sceneTranscript(info, scene, budget = 16000, perMessage = 2500) {
+export function sceneTranscript(info, scene, budget = 24000, perMessage = 7000) {
     const parts = info.filter((x) => x.usable && x.i >= scene.start && x.i <= scene.end)
         .map((x) => `#${x.i} · ${x.name}${x.time ? ` · ${x.time}` : ''}\n${x.text.length > perMessage ? `${x.text.slice(0, perMessage)} […]` : x.text}`);
     let text = parts.join('\n\n');
@@ -1009,7 +1426,8 @@ export function addScene(st, scene, info, data) {
         where: str(data?.where, 80) || at(scene.start).place || '',
         from: at(scene.start).time || '', to: at(scene.end).time || '',
         fromAt: at(scene.start).abs ?? null, toAt: at(scene.end).abs ?? null,
-        text: str(data?.summary, 900),
+        text: str(data?.summary, 1400),
+        gist: str(data?.gist, 220),
         keys: [...scene.keys], start: scene.start, end: scene.end, settled: false, created: Date.now(),
     };
     if (!s.text) return null;
@@ -1031,7 +1449,8 @@ function span(from, to) {
 
 /** The part that changes slowly: threads, relationships, promises, key facts, timeline, recent scenes. */
 export function storyBlock(st, o = {}) {
-    const { scenes = 5, olderScenes = 12, timeline = 40, header = true, ownership = null, now = '', nowAt = null, zones = false } = o;
+    const { scenes = 5, olderScenes = 12, timeline = 40, header = true, ownership = null, now = '', nowAt = null, zones = false, who = null } = o;
+    const tag = (x) => (who ? whoTag(x, who) : '');
     const clockNow = nowAt ?? (now || null);
     const out = [];
     const act = activeMemories(st);
@@ -1044,51 +1463,332 @@ export function storyBlock(st, o = {}) {
     };
     // soonest deadline first, then the ones without one
     const byDue = open.slice().sort((a, b) => (whenAt(a, 'due', 'dueAt') ?? Infinity) - (whenAt(b, 'due', 'dueAt') ?? Infinity));
-    if (open.length) out.push('### Open threads', ...byDue.map((t) => `- ${t.title}${due(t)}: ${current(t)}`));
+    if (open.length) out.push('### Open threads', ...byDue.map((t) => `- ${t.title}${due(t)}: ${current(t)}${tag(t)}`));
     const rels = act.filter((m) => m.type === 'relationship');
     if (rels.length) out.push('', '### Relationships', ...rels.map((m) => `- ${(m.about || []).join(' & ')}: ${current(m)}`));
     const promises = act.filter((m) => m.type === 'promise');
-    if (promises.length) out.push('', '### Promises not yet kept', ...promises.map((m) => `- ${current(m)}`));
-    const key = act.filter((m) => m.type !== 'relationship' && m.type !== 'promise' && (m.pin || (m.type === 'fact' && m.imp >= 3)));
-    if (key.length) out.push('', '### Key facts', ...key.map((m) => `- ${current(m)}`));
+    if (promises.length) out.push('', '### Promises not yet kept', ...promises.map((m) => `- ${current(m)}${tag(m)}`));
+    const key = act.filter((m) => m.type !== 'relationship' && m.type !== 'promise' && (m.pin || (m.type === 'fact' && m.imp >= 3)) && !bundleOf(st, m)?.pin);
+    const pinnedB = (st.bundles || []).filter((b) => b.pin).map((b) => ({ b, ms: act.filter((m) => m.bundle === b.id) })).filter((x) => x.ms.length);
+    if (key.length || pinnedB.length) out.push('', '### Key facts', ...key.map((m) => `- ${current(m)}${tag(m)}`), ...pinnedB.flatMap((x) => bundleLines(x.b, x.ms, who)));
     const vtl = st.timeline.filter((e) => !e.hidden);
     if (vtl.length) {
         const tl = vtl.slice(-timeline);
         out.push('', '### Timeline');
         if (vtl.length > tl.length) out.push(`- (${vtl.length - tl.length} earlier events not shown)`);
-        out.push(...tl.map((e) => `- ${e.when ? `${e.when}${rel(whenAt(e), clockNow)}: ` : ''}${e.event}`));
+        out.push(...tl.map((e) => `- ${e.when ? `${e.when}${rel(whenAt(e), clockNow)}: ` : ''}${e.event}${tag(e)}`));
     }
     if (st.scenes.length) {
         const recent = st.scenes.slice(-scenes);
         const older = st.scenes.slice(0, -scenes).slice(-olderScenes);
         out.push('', '### Earlier scenes');
-        if (older.length) out.push(...older.map((s) => `- ${s.from ? `${shortWhen(s.from)}${rel(whenAt(s, 'from', 'fromAt'), clockNow)} · ` : ''}${s.title}${s.where ? ` (${s.where})` : ''}`));
-        out.push(...recent.map((s) => `- ${s.from ? `${span(s.from, s.to)}${rel(whenAt(s, 'from', 'fromAt'), clockNow)} · ` : ''}${s.where ? `${s.where}: ` : ''}${s.text}`));
+        // 1.10.3: an older scene is one line of substance (its gist) when it has one, not just its title
+        if (older.length) out.push(...older.map((s) => `- ${s.from ? `${shortWhen(s.from)}${rel(whenAt(s, 'from', 'fromAt'), clockNow)} · ` : ''}${s.gist || s.title}${s.where ? ` (${s.where})` : ''}${tag(s)}`));
+        out.push(...recent.map((s) => `- ${s.from ? `${span(s.from, s.to)}${rel(whenAt(s, 'from', 'fromAt'), clockNow)} · ` : ''}${s.where ? `${s.where}: ` : ''}${s.text}${tag(s)}`));
     }
     if (!out.length) return '';
     const own = header ? ownershipForStory(ownership) : '';
     const counted = now && storyMinutes(now) != null ? `; "ago" and "in" are counted from the current story time, ${now}` : '';
     const zoneNote = zones ? ' Times are local to where each thing happened (with their time zone where known); "ago" and "in" already account for time-zone changes.' : '';
-    const intro = `[Story memory: what has happened and what is still pending. Stay consistent with it. Times are in-story${counted}.${zoneNote}]`;
+    const whoNote = who ? ' These notes are for you as the narrator, not for the characters: "[known by …]" lists who was there or has been told; anyone else has no way of knowing it, unless it is part of their own past.' : '';
+    const intro = `[Story memory: what has happened and what is still pending. Stay consistent with it. Times are in-story${counted}.${zoneNote}${whoNote}]`;
     return (header ? [intro, ...(own ? [own] : []), ''] : []).concat(out).join('\n').replace(/\n{3,}/g, '\n\n').replace(/^\n+/, '');
 }
 
 /** The part that changes every turn: small memories the recent messages mention. */
-export function recallBlock(st, text, max = 12, now = '') {
-    const items = recallFor(st, text, max);
+export function recallBlock(st, text, max = 12, now = '', who = null) {
+    const items = pickUnits(st, text, max);
     if (!items.length) return '';
     const ago = (m) => ((m.type === 'event' || m.type === 'promise') && m.when ? rel(whenAt(m), now === '' ? null : now) : '');
-    return ['[Details from earlier in the story that matter right now:]', ...items.map((m) => `- ${TYPE_LABEL[m.type]}${(m.about || []).length ? ` · ${m.about.join(', ')}` : ''}${ago(m)}: ${current(m)}`)].join('\n');
+    return ['[Details from earlier in the story that matter right now:]', ...items.flatMap(({ b, ms, m }) => (b ? bundleLines(b, ms, who) : [`- ${TYPE_LABEL[m.type]}${(m.about || []).length ? ` · ${m.about.join(', ')}` : ''}${ago(m)}: ${current(m)}${who ? whoTag(m, who) : ''}`]))].join('\n');
 }
 
 /** Everything, for a "previously" recap or a quick look. */
-export function fullText(st) {
+export function fullText(st, archive = null) {
     const block = storyBlock(st, { scenes: 999, olderScenes: 0, timeline: 999, header: false });
     const rest = activeMemories(st).filter((m) => !ALWAYS(m));
     const more = rest.length ? ['', '### Other details', ...rest.map((m) => `- ${TYPE_LABEL[m.type]}${(m.about || []).length ? ` · ${m.about.join(', ')}` : ''}: ${current(m)}`)] : [];
-    const closed = st.threads.filter((t) => t.status === 'closed');
+    const closed = [...archivedOnly(st, archive, 'threads').reverse(), ...st.threads.filter((t) => t.status === 'closed')];
     const done = closed.length ? ['', '### Resolved threads', ...closed.map((t) => `- ${t.title}: ${t.resolution || current(t)}`)] : [];
     return [block, ...more, ...done].join('\n').trim();
+}
+
+// ─────────────────────────────── who knows what (1.11) ───────────────────────────────
+// Every entry remembers who was there when it happened: the tracker's CharactersPresent for the message it came
+// from, kept on the version (`p`), the event or the scene. Being told later is found by the knowledge check and
+// kept in `told`; someone listed as present who slept through it or was out of earshot goes in `missed`. A list
+// you write yourself (`whoHand`) replaces all of it. Entries with none of these are "not known" (null): untagged.
+
+const TITLES = new Set('mr mrs ms miss dr doctor prof professor sir lady lord king queen prince princess agent captain director general the'.split(' '));
+const nameParts = (n) => { const w = String(n || '').toLowerCase().match(/[\p{L}\p{N}'’-]+/gu) || []; const c = w.filter((x) => !TITLES.has(x)); return c.length ? c : w; };
+/** "Xavier", "Professor Xavier" and "Charles Xavier" are one person; "Tony Stark" and "Howard Stark" aren't. */
+export function sameWho(a, b) {
+    const A = nameParts(a), B = nameParts(b);
+    if (!A.length || !B.length) return false;
+    const [s, l] = A.length <= B.length ? [A, B] : [B, A];
+    return s.every((x) => l.includes(x));
+}
+const hasWho = (list, n) => (list || []).some((x) => sameWho(x, n));
+function unionWho(...lists) {
+    const out = [];
+    for (const l of lists) for (const n of l || []) if (n && !hasWho(out, n)) out.push(n);
+    return out;
+}
+
+/** Who the tracker says is in the scene, as a list of names, or null when it doesn't say. */
+function presentIn(t) {
+    const v = t.CharactersPresent ?? t.charactersPresent;
+    const list = Array.isArray(v) ? v : typeof v === 'string' ? v.split(/[,;\n]/) : null;
+    if (!list) return null;
+    const out = list.map((x) => String(typeof x === 'string' ? x : x?.name ?? '').replace(/\s*\(.*?\)\s*/g, ' ').trim()).filter((x) => x && x.length <= 60 && !/^(none|n\/a|unknown|nobody|no one|<.*>)$/i.test(x));
+    return out.length ? out : null;
+}
+/** A message without a tracker counts the same people as the one before it. */
+function fillPresence(info) {
+    let last = null;
+    for (const x of info) { if (x.here) last = x.here; else if (x.usable) x.here = last; }
+    return info;
+}
+
+/** Everyone the tracker has ever listed in this chat, most present first. */
+export function castOf(info) {
+    const c = [];
+    for (const x of info) for (const n of x.here || []) {
+        const e = c.find((y) => sameWho(y.n, n));
+        if (e) e.c++; else c.push({ n, c: 1 });
+    }
+    return c.sort((a, b) => b.c - a.c).map((x) => x.n);
+}
+
+/** Notes on every entry who was there for it. Cheap; run whenever the chat or the memory changes. @returns how many changed */
+export function stampWho(st, info) {
+    const byKey = new Map(info.map((x) => [x.key, x]));
+    // settled or hand-edited wordings have no message left: the message with the very same in-story time stands in
+    const byTime = new Map();
+    for (const x of info) if (x.time && x.here && !byTime.has(x.time)) byTime.set(x.time, x);
+    let n = 0;
+    const cast = castOf(info);
+    const put = (o, p) => { if (p && JSON.stringify(o.p) !== JSON.stringify(p)) { o.p = p.slice(); n++; } };
+    for (const m of [...st.memories, ...st.threads]) for (const v of m.v) {
+        if (v.pf) { // settled by a merge
+            // 1.12: merges used to count what a memory is about ("marriage contract") among the people who know it
+            const p = (v.p || []).filter((x) => isName(x) || hasWho(cast, x));
+            if (p.length && p.length !== v.p?.length) { v.p = p; n++; }
+            continue;
+        }
+        if (v.k != null) put(v, byKey.get(v.k)?.here);
+        else if (!v.p && m.origin !== 'manual' && !m.v.some((y) => y.p || y.k != null)) put(v, byTime.get(m.when || m.opened)?.here);
+    }
+    for (const e of st.timeline) {
+        if (e.pf) continue;
+        if (e.k != null) put(e, byKey.get(e.k)?.here);
+        else if (!e.p && e.when) put(e, byTime.get(e.when)?.here);
+    }
+    for (const s of st.scenes) {
+        const xs = (s.keys || []).map((k) => byKey.get(k)).filter((x) => x?.here);
+        if (!xs.length || xs.length < (s.keys || []).length * 0.5) continue;
+        const cnt = castOf(xs).map((name) => ({ name, c: xs.filter((x) => hasWho(x.here, name)).length }));
+        put(s, cnt.filter((x) => x.c >= xs.length * 0.8).map((x) => x.name));
+        const part = cnt.filter((x) => x.c < xs.length * 0.8).map((x) => x.name);
+        if (JSON.stringify(s.part || []) !== JSON.stringify(part)) { if (part.length) s.part = part; else delete s.part; n++; }
+    }
+    return n;
+}
+
+/** These concern the people they're about, who know it without a scene for it (`cast`: only actual characters count). */
+const OWN = new Set(['relationship', 'promise', 'fact', 'person']);
+/** Who knows an entry, or null when that isn't recorded. */
+export function knowersOf(x, cast = null) {
+    if (Array.isArray(x.whoHand)) return x.whoHand;
+    const lists = x.v ? x.v.map((y) => y.p).filter(Boolean) : x.p ? [x.p] : [];
+    if (!lists.length) return null; // who was there isn't known, so being told says nothing about the others
+    const own = OWN.has(x.type) ? (x.about || []).filter((a) => !cast || hasWho(cast, a)) : [];
+    const there = unionWho(...lists, own).filter((n) => !(x.missed || []).some((y) => sameWho(y.n, n)));
+    return unionWho(there, (x.told || []).map((y) => y.n));
+}
+const knows = (x, n) => hasWho(knowersOf(x), n);
+function addTold(x, { n, k, how = 'told', from = '' }) {
+    x.told = [...(x.told || []), { n, k, how, ...(from ? { from } : {}) }];
+    if (x.told.length > 20) x.told = x.told.slice(-20);
+}
+/** After a merge the text holds everything from the group, so only those who knew every part know it (or, when nobody did, anyone who knew some). */
+function mergeWho(main, group) {
+    const lists = group.map((x) => knowersOf(x, [])).filter(Boolean); // [] = only who was there or told, not what it's about
+    if (!lists.length || group.some((x) => Array.isArray(x.whoHand))) return;
+    let all = lists[0].filter((n) => lists.every((l) => hasWho(l, n)));
+    if (!all.length) all = unionWho(...lists);
+    delete main.told; delete main.missed;
+    if (main.v) for (const v of main.v) { v.p = all.slice(); v.pf = 1; }
+    else { main.p = all; main.pf = 1; }
+}
+
+/** " [known by Loki, Cass]" for a line of the story memory ('' when not recorded). */
+export function whoTag(x, cast = null) {
+    const k = knowersOf(x, Array.isArray(cast) && cast.length ? cast : null);
+    if (!k) return '';
+    const part = (x.part || []).filter((n) => !hasWho(k, n));
+    if (!k.length && !part.length) return ' [known by nobody yet]';
+    return ` [known by ${k.slice(0, 8).join(', ') || 'nobody fully'}${k.length > 8 ? ` and ${k.length - 8} more` : ''}${part.length ? `; ${part.join(', ')} there for part of it` : ''}]`;
+}
+
+/** The stretches of the chat (2+ messages) that `name` wasn't there for, after first turning up. */
+export function absences(info, name) {
+    const xs = info.filter((x) => x.usable && x.here);
+    const first = xs.findIndex((x) => hasWho(x.here, name));
+    if (first < 0) return { first: null, gaps: [] };
+    const gaps = [];
+    let g = null;
+    for (const x of xs.slice(first)) {
+        if (hasWho(x.here, name)) { g = null; continue; }
+        if (!g) { g = { n: 0, from: x.time, to: x.time, place: x.place, with: [] }; gaps.push(g); }
+        g.n++; g.to = x.time || g.to; g.with = unionWho(g.with, x.here);
+    }
+    return { first: first === 0 ? null : xs[first], gaps: gaps.filter((y) => y.n >= 2) };
+}
+
+/** A real name ("Charles Xavier"), not a description ("Woman in heavy coat", "MTA worker"). */
+const isName = (n) => String(n).split(/\s+/).every((w) => /^\p{Lu}/u.test(w)) && !/^(teenager|waiter|waitress|guard|student|driver|man|woman|boy|girl|server|stranger)s?$/i.test(n);
+const nameWordsOf = (n) => String(n).split(/\s+/).filter((w) => w.length > 2 && !TITLES.has(w.toLowerCase()));
+
+/**
+ * What the people in the scene know and don't, for the end of the prompt: since when they've been around, what
+ * went on without them, what they were told, and the nearby things nobody has told them. The persona is left out
+ * (the user writes them).
+ */
+export function whoBlock(st, info, { user = '', text = '', items = [], gaps = 3, told = 5, unknown = 5, people = 6 } = {}) {
+    const last = info.filter((x) => x.usable && x.here).pop();
+    if (!last) return '';
+    const cast = castOf(info);
+    const here = last.here.filter((n) => !sameWho(n, user));
+    // people away from the scene but just mentioned (a phone call, someone about to walk in)
+    const near = cast.filter((n) => !hasWho(last.here, n) && !sameWho(n, user) && isName(n) && nameWordsOf(n).some((w) => new RegExp(`(^|[^\\p{L}])${escRe(w)}(?=$|[^\\p{L}])`, 'u').test(text)));
+    const list = unionWho(here, near).slice(0, people);
+    if (!list.length) return '';
+    const q = stems(text);
+    // what could slip out: the entries closest to what's going on, then the ones that matter most
+    const pool = [...new Set([...items.filter((m) => m.imp >= 2 || m.pin), ...activeMemories(st).filter((m) => m.type === 'promise' || (m.type === 'event' && m.imp >= 2)), ...st.threads.filter((t) => t.status === 'open'), ...visibleTimeline(st).slice(-20)])]
+        .map((x, i) => { const w = x.event ?? current(x); return { x, w, s: overlap(stems(w), q) + (items.includes(x) ? 0.4 : 0) + 0.1 * (x.imp || 1) + i * 0.001 }; })
+        .sort((a, b) => b.s - a.s);
+    const all = [...activeMemories(st), ...visibleTimeline(st)];
+    const lines = [];
+    for (const n of list) {
+        const { first, gaps: away } = absences(info, n);
+        const bits = [];
+        if (first) bits.push(`first turns up ${shortWhen(first.time) || `at message #${first.i}`}; wasn't there for anything before that.`);
+        if (away.length) bits.push(`Away for: ${away.slice(-gaps).map((g) => `${span(g.from, g.to)}${g.place ? ` at ${g.place.split(',')[0]}` : ''} (${g.with.join(', ')})`).join('; ')}.`);
+        const heard = all.filter((x) => (x.told || []).some((y) => sameWho(y.n, n))).slice(-told);
+        if (heard.length) bits.push(`Has since learned: ${heard.map((x) => short(x.event ?? current(x))).join('; ')}.`);
+        const seen = [], dont = [], bs = new Set();
+        for (const { x, w } of pool) {
+            // someone who knows none of a bundle gets one line for it, not one per detail
+            const b = x.bundle ? bundleOf(st, x) : null;
+            if (b) {
+                if (bs.has(b.id)) continue;
+                const ks = bundleParts(st, b).map((m) => knowersOf(m, cast)).filter(Boolean);
+                if (ks.length > 1 && !ks.some((y) => hasWho(y, n))) {
+                    bs.add(b.id); dont.push(`anything about ${lowerThe(b.title)}`);
+                    if (dont.length >= unknown) break;
+                    continue;
+                }
+            }
+            const k = knowersOf(x, cast);
+            // what names them is part of their own life: they may well know it
+            if (!k || hasWho(k, n) || hasWho(x.part, n) || nameWordsOf(n).some((y) => mentions(w, y)) || seen.some((y) => overlap(y, w) >= 0.6)) continue;
+            seen.push(w); dont.push(short(w));
+            if (dont.length >= unknown) break;
+        }
+        if (dont.length) bits.push(`Hasn't been told: ${dont.join('; ')}.`);
+        if (bits.length) lines.push(`- ${n}${hasWho(here, n) ? '' : ' (not in the scene)'}: ${bits.join(' ')}`);
+    }
+    const head = '[Who knows what. The chat above includes scenes these people were not in. Each of them knows only what they saw, heard or were told, plus their own life, work and friendships from before the story. "Hasn\'t been told" means the story never shows it; this list can run behind: if the chat shows someone finding something out, they know it from then on. Anyone who walks in new knows none of it.]';
+    return [head, ...lines].join('\n');
+}
+const lowerThe = (t) => String(t).replace(/^(The|A|An)\s/, (x) => x.toLowerCase());
+const short = (t, n = 110) => clampText(t, n).replace(/[.…]+$/, '');
+
+// ── the knowledge check: who found out later ──
+
+/** The entries a stretch of chat could have taught someone: recorded by then, touched on in it, and new to somebody there. */
+export function whoCandidates(st, info, b, { max = 30, events = 12 } = {}) {
+    const at = new Map(info.map((x) => [x.key, x.i]));
+    const xs = info.filter((x) => b.byNum[x.i] === x.key);
+    const people = unionWho(...xs.map((x) => x.here));
+    const text = xs.map((x) => x.text).join('\n');
+    const cast = castOf(info);
+    const fresh = new Set(b.newKeys);
+    const startOf = (x) => { const ks = (x.v ? x.v.map((y) => y.k) : [x.k]).filter((k) => k != null && at.has(k)); return ks.length ? Math.min(...ks.map((k) => at.get(k))) : (Number.isFinite(x.msg) && x.when && info[x.msg]?.time === x.when ? x.msg : -1); };
+    const useful = (x) => {
+        if (Array.isArray(x.whoHand) || startOf(x) > b.lastNew) return false;
+        const k = knowersOf(x, cast);
+        if (!k) return false;
+        return people.some((n) => !hasWho(k, n)) || (x.v ? x.v.some((y) => fresh.has(y.k)) : fresh.has(x.k));
+    };
+    const mems = activeMemories(st).filter((m) => m.type !== 'relationship' && m.type !== 'place' && useful(m));
+    const q = stems(text);
+    const picked = mems.map((m) => ({ m, s: overlap(stems(current(m)), q) + (m.imp || 1) * 0.05 })).sort((a, c) => c.s - a.s).slice(0, max).map((x) => x.m);
+    const tls = visibleTimeline(st).filter(useful);
+    // the ones the messages touch on (however old), and the latest few
+    const tl = [...new Set([...tls.map((e) => ({ e, s: overlap(stems(e.event), q) })).sort((x, y) => y.s - x.s).slice(0, events).map((x) => x.e), ...tls.slice(-4)])];
+    return { items: [...picked, ...tl], people, text: xs.map((x) => `#${x.i} · ${x.name}${x.time ? ` · ${x.time}` : ''}${x.here ? ` · in the scene: ${x.here.join(', ')}` : ''}${fresh.has(x.key) ? '' : ' · (context)'}\n${x.text.length > 9000 ? `${x.text.slice(0, 9000)} […]` : x.text}`).join('\n\n') };
+}
+
+export function whoRequest({ user, char, items, batch, cast = [] }) {
+    const list = items.map((x) => `${x.id} | known by ${(knowersOf(x, cast) || []).join(', ') || 'nobody'} | ${x.event ?? current(x)}`).join('\n');
+    const system = `You keep track of who knows what in a long roleplay between ${user} (played by the user) and ${char} (played by the AI, along with everyone else). Below are recorded facts with who knows each one, and a stretch of the story.
+
+Find two things, and nothing else:
+- "learned": someone who is NOT in a fact's "known by" list finds that fact out in these messages: another person says it to them or in front of them, they read it, overhear it, or see it happen. The messages must show it. Give the message number and copy the few words (4 to 15) that tell them, exactly as written.
+- "missed": someone who IS in a fact's "known by" list was in the scene for it but could not have noticed: asleep, unconscious, out of earshot, or it was only another person's private thought, or a thing done secretly. Only for facts that come from these messages. Copy the few words that show it.
+
+Rules:
+- Narration is for the reader. A character doesn't learn something because the narrator mentions it.
+- Learning part of a fact, or that a topic exists, is not learning the fact. "I marked up fourteen clauses" doesn't tell anyone what the clauses say.
+- Someone already acting as if they knew it is not proof that they were told.
+- Being in the same building, or being a clever or well-informed person, is not finding out.
+- Most stretches have few or none. When in doubt, leave it out.
+
+Return ONLY JSON: {"learned": [{"id": "m12", "who": ["<name>"], "from": "<who told them, or empty>", "how": "told|overheard|read|saw", "msg": 41, "words": "<copied words>"}], "missed": [{"id": "m15", "who": ["<name>"], "msg": 43, "words": "<copied words>"}]}`;
+    return [{ role: 'system', content: system }, { role: 'user', content: `# Recorded facts\n${list}\n\n# The messages\n${batch}\n\nReturn only the JSON object.` }];
+}
+
+/**
+ * Applies a knowledge check. Each claim needs its proof: the copied words must be in that message, and the person
+ * must be there (or named in it, for a call or a letter). @returns {{learned, missed, refused}} or null
+ */
+export function applyWho(st, data, { info, b, ids }) {
+    if (!data || typeof data !== 'object' || (!Array.isArray(data.learned) && !Array.isArray(data.missed))) return null;
+    const r = { learned: 0, missed: 0, refused: 0 };
+    const cast = castOf(info), allowed = new Set(ids);
+    const find = (id) => (allowed.has(id) ? st.memories.find((m) => m.id === id) || st.timeline.find((e) => e.id === id) : null);
+    const flat = (t) => (String(t || '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || []).join(' ');
+    const proof = (c) => {
+        const x = info[Number(c?.msg)];
+        if (!x || b.byNum[x.i] !== x.key || !b.newKeys.includes(x.key)) return null;
+        const w = flat(c.words);
+        return w.split(' ').length >= 3 && flat(x.text).includes(w) ? x : null;
+    };
+    const each = (list, fn) => {
+        for (const c of asList(list)) {
+            const x = find(String(c?.id || '')), msg = x && !Array.isArray(x.whoHand) ? proof(c) : null;
+            if (!msg) { r.refused++; continue; }
+            for (const raw of names(c.who)) {
+                const n = cast.find((y) => sameWho(y, raw));
+                if (!n || !(hasWho(msg.here, n) || mentions(msg.text, n) || mentions(msg.text, raw))) { r.refused++; continue; }
+                fn(x, n, msg, c);
+            }
+        }
+    };
+    each(data.missed, (x, n, msg) => {
+        const own = x.v ? x.v.some((v) => v.k === msg.key) : x.k === msg.key;
+        if (!own || !knows(x, n) || (x.told || []).some((y) => sameWho(y.n, n)) || (OWN.has(x.type) && hasWho(x.about, n))) { r.refused++; return; }
+        x.missed = [...(x.missed || []), { n, k: msg.key }]; r.missed++;
+    });
+    each(data.learned, (x, n, msg, c) => {
+        if (hasWho(knowersOf(x, cast), n)) return;
+        const how = ['told', 'overheard', 'read', 'saw'].includes(String(c.how).toLowerCase()) ? String(c.how).toLowerCase() : 'told';
+        addTold(x, { n, k: msg.key, how, from: str(c.from, 60) }); r.learned++;
+    });
+    return r;
 }
 
 // ─────────────────────────────── running-clock times for entries saved before 1.2 ───────────────────────────────
@@ -1130,8 +1830,6 @@ export function parseMilestoneLines(text) {
 
 // ─────────────────────────────── earlier chapters ───────────────────────────────
 
-const samePair = (a, b) => (a || []).length >= 2 && (b || []).length >= 2
-    && (a || []).every((x) => (b || []).some((y) => y.toLowerCase() === x.toLowerCase()));
 
 /**
  * Merges what was read from earlier chapters (`early`) into this chat's memory, underneath what's already
@@ -1144,17 +1842,25 @@ export function mergeEarlier(st, early) {
     const r = { memories: 0, threads: 0, events: 0, scenes: 0 };
     const mem = [];
     for (const e of early.memories) {
+        if (e.retired) continue; // retired ones stay where they were (and in the story's archive)
         if (e.type === 'relationship') {
-            const cur = st.memories.find((m) => m.type === 'relationship' && samePair(m.about, e.about));
+            const cur = st.memories.find((m) => m.type === 'relationship' && !m.retired && samePairOf(m.about, e.about));
             if (cur) {
                 cur.v = [...e.v, ...cur.v];
-                while (cur.v.length > MAX_VERSIONS) { cur.v.shift(); cur.v[0].k = null; }
+                while (cur.v.length > MAX_VERSIONS) dropOldest(cur);
                 continue;
             }
         }
-        const w = words(current(e));
-        if (st.memories.some((m) => m.type === e.type && overlap(words(current(m)), w) >= 0.7)) continue;
-        mem.push({ ...e, id: newId(st, 'm') });
+        if (duplicateOf(st, e.type, e.about || [], current(e))) continue;
+        const c = { ...e, id: newId(st, 'm') };
+        const b = bundleOf(early, e);
+        delete c.bundle;
+        if (b) {
+            const here = st.bundles.find((x) => bundleCore(x).toLowerCase() === bundleCore(b).toLowerCase()) || addBundle(st, { title: b.title, keys: b.keys });
+            if (b.pin) here.pin = true;
+            c.bundle = here.id;
+        }
+        mem.push(c);
         r.memories++;
     }
     st.memories = [...mem, ...st.memories];
@@ -1168,7 +1874,12 @@ export function mergeEarlier(st, early) {
     }
     st.threads = [...thr, ...st.threads];
 
-    for (const e of early.timeline) if (addEvent(st, { event: e.event, when: e.when, origin: e.origin || 'story', k: null, msg: null })) r.events++;
+    for (const e of early.timeline) {
+        const x = addEvent(st, { event: e.event, when: e.when, origin: e.origin || 'story', k: null, msg: null });
+        if (!x) continue;
+        for (const f of ['p', 'told', 'missed', 'whoHand']) if (e[f]) x[f] = structuredClone(e[f]);
+        r.events++;
+    }
 
     const sc = [];
     for (const s of early.scenes) {
@@ -1187,22 +1898,36 @@ export function scenesToWriteFinished(scenes, st) {
 
 // ─────────────────────────────── tidying (consolidation) ───────────────────────────────
 
-/** When a list is longer than this, it gets tidied; the tidy aims for about 60% of it. */
-export const TIDY_AT = { event: 20, fact: 40, person: 30, group: 20, place: 25, object: 25, promise: 12, timeline: 40, threads: 8 };
+/**
+ * When a list is longer than this, it gets tidied. Since 1.10 a memory tidy merges duplicates and drops only
+ * plain trivia (no number to reach), and a list isn't tidied again until it has grown by TIDY_AGAIN since.
+ */
+export const TIDY_AT = { event: 30, fact: 60, person: 40, group: 25, place: 35, object: 35, promise: 15, timeline: 40, threads: 8 };
+export const TIDY_AGAIN = { timeline: 8, threads: 3, other: 10 };
 export const visibleTimeline = (st) => st.timeline.filter((e) => !e.hidden);
 const openThreads = (st) => st.threads.filter((t) => t.status === 'open');
-const tidyable = (st, type) => activeMemories(st).filter((m) => m.type === type && !m.pin);
+const tidyable = (st, type) => activeMemories(st).filter((m) => m.type === type && !m.pin && !m.bundle); // a bundle's details are kept as they are
 const tlTidyable = (st) => visibleTimeline(st).filter((e) => e.origin !== 'manual' && e.origin !== 'import');
+
+/** How long a list is, as the tidy counts it. */
+export const tidyCount = (st, kind) => (kind === 'timeline' ? tlTidyable(st).length : kind === 'threads' ? openThreads(st).length : tidyable(st, kind).length);
+/** Relationship memories about the same pair (should be one). */
+const relDoubles = (st) => {
+    const rels = tidyable(st, 'relationship');
+    return rels.some((a, i) => rels.some((b, j) => j > i && samePairOf(a.about, b.about)));
+};
 
 /** Lists over their limit (or every list worth tidying when `all`), biggest first. */
 export function tidyTargets(st, all = false) {
     const out = [];
+    const mark = st.tidyMark || {};
     for (const [type, at] of Object.entries(TIDY_AT)) {
-        const n = type === 'timeline' ? tlTidyable(st).length : type === 'threads' ? openThreads(st).length : tidyable(st, type).length;
-        // the timeline and threads are only merged and settled, not cut down hard
-        const share = type === 'timeline' ? 0.8 : type === 'threads' ? 0.75 : 0.6;
-        if (n > at || (all && n >= (type === 'threads' ? 3 : 6))) out.push({ kind: type, n, target: Math.max(4, Math.round((type === 'timeline' || type === 'threads' ? n : Math.min(n, at)) * share)) });
+        const n = tidyCount(st, type);
+        // tidied already: not again until it has grown by a few since
+        const again = mark[type] != null && n < mark[type] + (TIDY_AGAIN[type] || TIDY_AGAIN.other);
+        if ((n > at && !again) || (all && n >= (type === 'threads' ? 3 : 6))) out.push({ kind: type, n, target: type === 'timeline' ? Math.max(4, Math.round(n * 0.8)) : type === 'threads' ? Math.max(3, Math.round(n * 0.75)) : n });
     }
+    if (!out.some((x) => x.kind === 'relationship') && relDoubles(st)) { const n = tidyCount(st, 'relationship'); out.push({ kind: 'relationship', n, target: n }); }
     // lists with entries far over the length limit get shortened even when they aren't long
     for (const type of TYPES) {
         if (out.some((x) => x.kind === type)) continue;
@@ -1212,6 +1937,8 @@ export function tidyTargets(st, all = false) {
     }
     return out.sort((a, b) => b.n / (TIDY_AT[b.kind] || 1) - a.n / (TIDY_AT[a.kind] || 1));
 }
+/** After a tidy: remember how long the list was, so it isn't tidied again right away. */
+export function markTidied(st, kind) { st.tidyMark = Object.assign({}, st.tidyMark, { [kind]: tidyCount(st, kind) }); }
 
 export function tidyRequest(st, kind, target, { user, char, ownership }) {
     if (kind === 'threads') {
@@ -1237,22 +1964,23 @@ Every id must appear exactly once, in "keep" (alone or merged) or in "close".`;
 
 - Merge entries about the same moment or the same development into one, even when they're worded differently ("Legal challenge to the courtship" and "First legal objection lodged" are one event), keeping the most accurate time from among them.
 - Drop only small moments (messages sent, errands, meals, conversations that changed nothing). Keep every first and every turning point. Keep about ${target} events.
-- Each kept event: 3–12 words, past tense, no date in the text.
+- Each kept event: 5–25 words, past tense, saying what it actually was (the terms of a deal, what was decided, what was revealed), not just that it happened, no date in the text. Keep the specifics of every entry you merge.
 ${fixed ? `- These are on the timeline already and stay; don't repeat them:\n${fixed}\n` : ''}
-Return ONLY JSON: {"keep": [{"ids": ["e3", "e7"], "event": "<3–12 words>", "when": "<one of the given times, copied exactly>"}]}
+Return ONLY JSON: {"keep": [{"ids": ["e3", "e7"], "event": "<5–25 words>", "when": "<one of the given times, copied exactly>"}]}
 Anything you don't keep is hidden.`;
         return [{ role: 'system', content: system }, { role: 'user', content: `# Timeline\n${list}\n\nReturn only the JSON object.` }];
     }
     const items = tidyable(st, kind);
     const list = items.map((m) => `${m.id} | ${(m.about || []).join(', ')} | importance ${m.imp || 1} | ${current(m)}`).join('\n');
-    const system = `You tidy part of the memory of a long roleplay between ${user} (played by the user) and ${char} (played by the AI). Below are all its "${kind}" memories. Make the list shorter and cleaner:
+    const system = `You tidy part of the memory of a long roleplay between ${user} (played by the user) and ${char} (played by the AI). Below are all its "${kind}" memories. Your main job is merging duplicates; dropping is the exception.
 
-- Merge memories that say the same thing, or are parts of one thing, into one.
-- Drop memories nobody will need again: descriptive color, one-off actions, play-by-play of what happened (the scene histories cover that), and anything another tool keeps:
+- Merge memories that say the same thing, or are parts of one thing, into one, keeping every name and specific from them (titles, places, numbers, who knows what).${kind === 'relationship' ? '\n- Keep ONE memory per pair of characters: merge every memory about the same two people into one that says how they stand with each other now.' : ''}
+- Drop only plain trivia nobody will bring up again: descriptive color, a one-off errand, play-by-play of what happened (the scene histories cover that), and anything another tool keeps:
 ${rowsFor(ownership)}
-- Each kept memory: ONE sentence of at most ${kind === 'relationship' ? '50 words, saying how the two stand with each other now (not the story of how they got there)' : '30 words'}, keeping names and specifics (titles, places, numbers).${kind === 'relationship' ? ' Keep one per pair of characters.' : ''}
+- Never drop: a named person, place, group or object; a secret or who knows it; a first; a decision, plan, promise or deadline; anything with importance 2 or 3.
+- When in doubt, keep it. Keeping everything is fine; there is no number to reach.
+- Each kept memory: ONE sentence of at most ${kind === 'relationship' ? '50 words, saying how the two stand with each other now (not the story of how they got there)' : '30 words'}.
 - If one is filed under the wrong type, give it the right one (${TYPES.join(', ')}).
-- Keep at most ${target}.
 
 Return ONLY JSON:
 {"keep": [{"ids": ["m3", "m9"], "type": "${kind}", "about": ["<names>"], "text": "<one sentence>", "keys": ["<1–4 words>"], "importance": 1}], "drop": ["m4"]}
@@ -1281,10 +2009,12 @@ export function applyTidy(st, kind, data) {
             const main = group[0];
             const title = str(g.title, 120), text = clampText(str(g.text, 2000), LIMITS.thread);
             if (title) main.title = title;
-            if (text && text !== current(main)) pushVersion(main, text, group.map((t) => t.v[t.v.length - 1]?.k).filter(Boolean).pop() ?? null);
+            const clean = stripEcho(text, { title: main.title });
+            if (clean && clean !== current(main)) pushVersion(main, clean, group.map((t) => t.v[t.v.length - 1]?.k).filter(Boolean).pop() ?? null);
             const due = str(g.due, 80);
             const src = group.find((t) => t.due && t.due === due);
             if (src && src !== main) Object.assign(main, { due: src.due, dueAt: src.dueAt });
+            mergeWho(main, group);
             main.updated = now;
             for (const t of group.slice(1)) { Object.assign(t, { status: 'closed', merged: main.id, resolution: `Merged into "${main.title}".`, closeK: null, updated: now }); r.merged++; }
             r.kept++;
@@ -1309,6 +2039,7 @@ export function applyTidy(st, kind, data) {
             const whens = ids.map((id) => pool.get(id).when);
             main.event = clampText(splitLeadingWhen(str(g.event, 400)).text || main.event, LIMITS.event);
             if (g.when && whens.includes(String(g.when))) main.when = String(g.when);
+            mergeWho(main, ids.map((id) => pool.get(id)));
             for (const id of ids.slice(1)) { Object.assign(pool.get(id), { hidden: true, tidied: 'merged' }); r.merged++; }
             r.kept++;
         }
@@ -1333,15 +2064,91 @@ export function applyTidy(st, kind, data) {
         if (asList(g.about).length) main.about = names(g.about);
         if (asList(g.keys).length) main.keys = names(g.keys).slice(0, 4);
         if ([1, 2, 3].includes(Number(g.importance))) main.imp = Number(g.importance);
-        if (text && text !== current(main)) main.v.push({ text, k: newestK });
-        while (main.v.length > MAX_VERSIONS) { main.v.shift(); main.v[0].k = null; }
+        const clean = stripEcho(text, { about: main.about });
+        if (clean && clean !== current(main)) main.v.push({ text: clean, k: newestK });
+        while (main.v.length > MAX_VERSIONS) dropOldest(main);
+        mergeWho(main, group);
         main.updated = now;
         for (const m of group) if (m !== main) { m.retired = true; m.tidied = 'merged'; m.mergedInto = main.id; m.updated = now; r.merged++; }
         r.kept++;
     }
+    // dropping is the exception: never something that matters, and at most a fifth of the list in one go
+    const maxDrop = Math.max(2, Math.floor(pool.size * 0.2));
     for (const id of asList(data.drop)) {
         const m = pool.get(id);
-        if (m && !used.has(id)) { m.retired = true; m.tidied = 'dropped'; m.updated = now; used.add(id); r.dropped++; }
+        if (!m || used.has(id) || (m.imp || 1) >= 2 || r.dropped >= maxDrop) continue;
+        m.retired = true; m.tidied = 'dropped'; m.updated = now; used.add(id); r.dropped++;
     }
     return used.size ? r : null;
+}
+
+// ─────────────────────────────── the archive (1.10) ───────────────────────────────
+// Retired memories, long-resolved threads and old scenes from earlier chapters are kept out of the chat file
+// (which SillyTavern rewrites on every save, and copies into every chapter, checkpoint and branch). They go to
+// one archive file per story, shared by all its chapters and branches. Nothing is ever removed from it: an
+// entry brought back into a chat is simply live there again (live entries hide their archived copy).
+
+export const ARCHIVE_KEEP = { closedThreads: 10, scenes: 20 };
+
+/** The story this memory belongs to: the same for every chapter, checkpoint and branch made from it. */
+export function storyIdOf(st) {
+    if (!st.storyId) st.storyId = `s${fnv(String(st.startedAt ?? st.chatId ?? 'chronicle'))}`;
+    return st.storyId;
+}
+export const emptyArchive = (storyId = null) => ({ v: 1, storyId, memories: [], threads: [], scenes: [] });
+
+/** What can leave the chat file now. `skip`: ids not to move (the memory open in the editor). */
+export function archiveCandidates(st, { skip = new Set(), keep = ARCHIVE_KEEP } = {}) {
+    const memories = st.memories.filter((m) => m.retired && !m.pin && !skip.has(m.id));
+    const closed = st.threads.filter((t) => t.status === 'closed').sort((a, b) => (b.updated || 0) - (a.updated || 0));
+    const threads = closed.slice(keep.closedThreads).filter((t) => !skip.has(t.id));
+    const scenes = st.scenes.slice(0, Math.max(0, st.scenes.length - keep.scenes)).filter((x) => x.settled && !skip.has(x.id));
+    return { memories, threads, scenes, count: memories.length + threads.length + scenes.length };
+}
+
+/** Adds entries to an archive (newer edits win). @returns a new archive */
+export function mergeArchive(cur, add, storyId = null) {
+    const out = emptyArchive(storyId ?? cur?.storyId ?? null);
+    for (const kind of ['memories', 'threads', 'scenes']) {
+        const map = new Map();
+        for (const x of asList(cur?.[kind])) map.set(uidOf(x), x);
+        for (const x of asList(add?.[kind])) {
+            const was = map.get(uidOf(x));
+            if (!was || (x.updated || 0) >= (was.updated || 0)) map.set(uidOf(x), structuredClone(x));
+        }
+        out[kind] = [...map.values()];
+    }
+    return out;
+}
+
+/** Takes archived entries out of the chat's memory (only those still eligible: still retired, still resolved). */
+export function dropArchived(st, moved) {
+    const has = (list) => new Set(asList(list).map(uidOf));
+    const m = has(moved.memories), t = has(moved.threads), sc = has(moved.scenes);
+    const before = st.memories.length + st.threads.length + st.scenes.length;
+    st.memories = st.memories.filter((x) => !(m.has(uidOf(x)) && x.retired && !x.pin));
+    st.threads = st.threads.filter((x) => !(t.has(uidOf(x)) && x.status === 'closed'));
+    st.scenes = st.scenes.filter((x) => !(sc.has(uidOf(x)) && x.settled));
+    return before - (st.memories.length + st.threads.length + st.scenes.length);
+}
+
+/** The archive's entries of one kind that aren't live in this chat (newest first). */
+export function archivedOnly(st, archive, kind) {
+    const live = new Set(asList(st?.[kind]).map(uidOf));
+    return asList(archive?.[kind]).filter((x) => !live.has(uidOf(x))).sort((a, b) => (b.updated || b.created || 0) - (a.updated || a.created || 0));
+}
+
+/** Brings one archived entry back into the chat's memory (as it was: a retired memory stays retired until you bring it back). */
+export function unarchive(st, archive, kind, uid) {
+    const x = asList(archive?.[kind]).find((y) => uidOf(y) === uid);
+    if (!x) return null;
+    const live = st[kind].find((y) => uidOf(y) === uid);
+    if (live) return live;
+    const copy = structuredClone(x);
+    const prefix = kind === 'memories' ? 'm' : kind === 'threads' ? 't' : 's';
+    if (st[kind].some((y) => y.id === copy.id)) { copy.id = newId(st, prefix); copy.created = copy.created || Date.now(); }
+    if (copy.bundle && !bundleOf(st, copy)) delete copy.bundle;
+    if (kind === 'scenes') { st.scenes.push(copy); st.scenes.sort((a, b) => (whenAt(a, 'from', 'fromAt') ?? 0) - (whenAt(b, 'from', 'fromAt') ?? 0)); }
+    else st[kind].push(copy);
+    return copy;
 }

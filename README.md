@@ -39,8 +39,37 @@ Each section folds; which are open is remembered.
 
 - **Short by design.** Each memory is one sentence, up to about 30 words (a relationship: 50). The reader is told not to do play-by-play or descriptive color, and to keep dates out of the text. Anything longer is cut at a sentence end. At most 6 new memories, 2 timeline events and 2 threads per reading.
 - **The timeline is for turning points:** firsts, confessions, injuries, moves, big decisions. Not every message sent.
-- **Tidy** (Smart Memory calls it consolidation). When a list grows past its limit (20 events, 40 facts, 30 timeline entries…), or an entry is far too long, the reading model merges duplicates, drops trivia and shortens. It runs by itself after a reading (switch it off in the settings), or from **Tidy up** in the panel. Nothing is deleted: tidied-away memories go under **Retired** (bring any back with one click), and trimmed timeline entries are hidden (**Show hidden** on the Timeline tab).
+- **Tidy** (Smart Memory calls it consolidation). When a list grows past its limit (30 events, 60 facts, 40 timeline entries…), when two relationship memories cover the same pair, or when an entry is far too long, the reading model merges duplicates and shortens. Since 1.10 it mostly merges: it drops only plain trivia, never anything of importance 2–3, and at most a fifth of a list in one go; there's no number to reach. A list isn't tidied again until it has grown by about ten since. It runs by itself after a reading (switch it off in the settings), or from **Tidy up** in the panel. Nothing is deleted: tidied-away memories go under **Retired** (bring any back with one click), and trimmed timeline entries are hidden (**Show hidden** on the Timeline tab).
+- **No re-adding.** A new memory is compared with the active ones and with the retired and archived ones (by type, who it's about and its words, names left out). If it was retired before and the story needs it again, the old one comes back with the new wording instead of a copy being added. A relationship stays one per pair even when a third name is listed.
+- **The archive (1.10).** Retired memories, threads resolved long ago (all but the latest 10) and settled scenes from earlier chapters (all but the latest 20) move out of the chat file into one archive file per story, `data/<user>/user/files/chronicle-<story>.json`, shared by all its chapters, checkpoints and branches. SillyTavern rewrites the whole chat file on every save and copies it into every new chapter, so this keeps saves small. The archive is written first; if that fails, nothing leaves the chat. Archived entries still show under **Retired**, **Resolved** and the Scenes tab, and open with one click. Nothing is ever removed from the archive.
+- **The memory check (1.10.1).** After each reading, a second small request sees only the memories that reading wrote, the same messages and what was already recorded about those people (plus the recent timeline and open threads). It fixes who did what ('"You sang," Loki said' means the listener sang), drops what only repeats something already recorded (an event and a fact about the same moment, a timeline entry in other words) and drops what the messages don't support. A dropped new memory is removed; a dropped update goes back to the earlier wording. Switch it off under the reading settings.
+- **Long messages are read whole** (up to 9,000 characters; before 1.10.1 everything after 4,000 was cut). The two context messages before a batch are sent as their last 1,500 characters.
+- **Details that outlast the messages (1.10.3).** Timeline entries (mostly the Tracker's Milestones) used to say only that something happened ("Loki agrees to Tony's workshop terms"). After each reading, entries whose messages are still in the chat are rewritten with what it actually was (who agreed to what, the terms, the secret itself), up to 25 words; the original stays as `short`. Scene histories are now up to 160 words with the substance (deal terms, decisions, revelations, news), read from up to 7,000 characters per message, and each gets a one-line gist; earlier scenes go into the prompt as their gist instead of just their title.
+- **Clear and read again (1.10.4).** In the menu. Empties this chat's memory, keeping (if ticked) what you made yourself and the timeline entries from Tracker's Milestones, which can't be read again; then reads the earlier chapters and the whole chat again. A copy is saved first to `user/files/chronicle-backup-<story>-<time>.json`, and **Undo the last clear** puts it back. Deleting messages only removes what still points at them; anything merged, tidied, carried from an earlier chapter or written by the checks doesn't, which is what this is for.
 - **Names.** "Loki Laufeyson" and "Loki" are treated as the same person: the shorter name wins.
+
+## Who knows what (1.11)
+
+The story model reads the whole chat, so it tends to let everyone know everything. Chronicle now keeps track:
+
+- **Who was there** comes from the tracker's CharactersPresent for the message an entry came from. No request needed, and entries from before 1.11 get it too. Someone there for only part of a scene is noted as that.
+- **Who found out later** comes from the knowledge check, a small request after each reading. A claim only counts if the copied words really are in that message and the person was there or named in it. It also notes who slept through something. **Work out who was told what** in the menu (or `/chronicle who`) does this for messages read earlier.
+- **What the story model gets:** `[known by …]` on each line of the story memory and the recalled details; a **Who knows what** block near the end (since when each person in the scene has been around, what went on without them, what they've learned since, what they haven't been told); and a short reminder at the very end, which you can edit in the settings.
+- **Setting it yourself:** the *Known by* field on a memory, thread, event or scene. Your list replaces the automatic one; empty it to go back. Use it for people who find things out in ways the messages don't show (a telepath).
+- After a merge, only those who knew every part count as knowing it. Delete or swipe the message where someone was told, and they don't know it any more.
+
+**Picking recalled details (1.11).** A match counts for more the rarer it is, so the main characters' names no longer bring back everything filed under them, and the list stops when the matches get weak instead of filling up.
+
+## Bundles (1.12)
+
+Several memories that are really one thing (the terms of one contract, how one person's powers work) can be kept together under a title.
+
+- **Make one:** *Memories → Bundle*, pick the memories, *Bundle them*. Or **Suggest bundles** (in the ⋯ menu, or `/chronicle bundles`): the reading model proposes groups and true repeats; you untick what doesn't fit.
+- **Details stay memories of their own**, so each keeps its versions, its message and its own *Known by* list. Nothing is reworded.
+- **In the prompt** a bundle takes one of the recall places and comes back whole, when its name or keywords come up or several of its subject words do. Pin it to keep it in every reply.
+- **New details** are filed into it by the reader, or because they use the bundle's name (or a keyword of two or more words). Move or take out a memory with the *Bundle* field in its editor.
+- Tidy leaves a bundle's details alone. Relationships and promises can't be bundled; they're always in the prompt already.
+- **Unbundle** puts the details back as separate memories. A repeat that was folded in is under Retired.
 
 ## Relative times and deadlines
 
@@ -92,12 +121,17 @@ Every view shares the top bar: chat name, status, the view switcher, **Read now*
 
 The minimized button shows how many things are new since you minimized it, and the next deadline.
 
+**Editing (1.12.1).** Every card in the memory list has Edit and Duplicate buttons. In the column, the window and on a phone the full editor opens inside the panel; changes save as you leave a field, and *Done* (or Esc) goes back. A duplicate opens for editing, stands beside the original and isn't tied to a message; Tidy merges copies that stay the same.
+
+**The ⋯ menu** is the same in every mode: where Chronicle sits (column, window, full screen) at the top, then *Read*, *Organize*, *Look* and *Start over*.
+
 ## Commands
 
 - `/chronicle` opens the workspace; `/chronicle window` opens it as a window beside the chat, `/chronicle full` full screen.
 - `/chronicle read` reads the waiting messages now.
 - `/chronicle all` reads the whole chat.
 - `/chronicle earlier` reads the earlier chapters into this one.
+- `/chronicle who` works out who was told what in the messages already read.
 - `/chronicle scene` makes the latest message start a new scene.
 - `/chronicle stop` stops reading.
 - `/chronicle status` returns what the story model sees.

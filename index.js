@@ -4,7 +4,8 @@
  * Every few messages a cheap model reads what's new and records small memories (relationships, facts,
  * promises, minor people, places, objects, events), story threads, timeline events and, when a scene ends,
  * a short scene history. Everything lives in the chat's own metadata, so each chat (and each branch) has its
- * own. Delete, edit or swipe a message and whatever came from it goes too.
+ * own. Delete, edit or swipe a message and whatever came from it goes too. Since 1.10, what's retired or long
+ * settled moves to one archive file per story (user/files/chronicle-<story>.json), out of the chat file.
  *
  * The timeline also feeds Tracker's Milestones field (see the patch to Tracker's milestoneBook.js), and
  * Chapters reads Chronicle when it writes a recap.
@@ -18,7 +19,8 @@ const ID = 'chronicle';
 const META = 'chronicle';
 const LOG = '[Chronicle]';
 const IN_PROMPT = 0, IN_CHAT = 1;
-const KEY_STORY = 'chronicle_story', KEY_RECALL = 'chronicle_recall';
+const KEY_STORY = 'chronicle_story', KEY_RECALL = 'chronicle_recall', KEY_WHO = 'chronicle_who', KEY_REMIND = 'chronicle_who_reminder';
+const WHO_REMINDER = "[Before you write, check everyone who speaks or acts, not only {{char}}: each knows only what they saw, heard or were told. Story memory, the Author's Note, the tracker and scenes they weren't in are for the narrator. Someone who wasn't there asks, guesses or gets it wrong; they never quote or hint at what they missed.]";
 
 const DEFAULTS = {
     enabled: true,
@@ -39,13 +41,20 @@ const DEFAULTS = {
     recallMax: 12,
     recallScan: 4,            // recent messages searched for names and keywords
     sceneCount: 5,
-    timelineMax: 40,
+    olderScenes: 6,           // earlier scenes listed by title (after the ones shown in full)
+    timelineMax: 20,
     trackerTimeline: true,    // Tracker's Milestones field reads and writes the timeline
     takeOverBook: true,       // import the tracker's milestone lorebook entry and switch it off
     ownership: null,          // null = the defaults in core.js
-    threadCheck: true,
-    timelineCheck: true,      // after each reading, a small request merges timeline entries about the same moment        // after each reading, a small request closes, merges and updates the open threads
+    threadCheck: true,        // after each reading, a small request closes, merges and updates the open threads
+    memoryCheck: true,        // 1.10.1: after each reading, check what it wrote (who did it, duplicates)
+    timelineDetail: true,     // 1.10.3: rewrite timeline entries with what actually happened, while their messages exist
+    timelineCheck: true,      // after each reading, a small request merges timeline entries about the same moment
     autoTidy: true,           // tidy a list (merge, drop trivia, shorten) when it grows past its limit
+    whoKnows: true,           // 1.11: say who knows each thing, and what the people in the scene don't know
+    whoCheck: true,           // 1.11: after each reading, find who was told something later
+    whoRemind: true,          // 1.11: a short reminder at the very end of the prompt
+    whoReminder: WHO_REMINDER,
     relativeTimes: true,      // "yesterday", "3 days ago", "in 2 days" next to dates, counted from the tracker's current time
 };
 
@@ -56,7 +65,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function cfg() {
     const es = ctx().extensionSettings;
     es[ID] = Object.assign({}, DEFAULTS, es[ID]);
-    return es[ID];
+    const s = es[ID];
+    // 1.10: the old default of 40 timeline events in the prompt becomes 20
+    if ((s.cfgV || 1) < 2) { if (s.timelineMax === 40) s.timelineMax = 20; s.cfgV = 2; }
+    return s;
 }
 const saveCfg = () => ctx().saveSettingsDebounced();
 /** How many of the newest messages are still settling. */
@@ -79,9 +91,99 @@ function getState() {
     if (meta[META].clockV !== 1) { C.backfillClock(meta[META], info()); meta[META].clockV = 1; save(); }
     return meta[META];
 }
-const info = () => C.readChat(ctx().chat, ctx().name1);
+/**
+ * The chat as Chronicle reads it. Reading it means hashing every message, and one update asks for it many
+ * times, so it's kept for a moment; any change to the messages (events below) throws it away.
+ */
+let infoCache = null;
+function info() {
+    const chat = ctx().chat || [];
+    const last = chat[chat.length - 1];
+    const c = infoCache;
+    if (c && c.chat === chat && c.n === chat.length && c.last === last?.mes && c.lastT === last?.tracker && Date.now() - c.t < 1000) return c.v;
+    const v = C.readChat(chat, ctx().name1);
+    infoCache = { chat, n: chat.length, last: last?.mes, lastT: last?.tracker, t: Date.now(), v };
+    return v;
+}
+const freshInfo = () => { infoCache = null; };
 const save = () => ctx().saveMetadataDebounced();
 const saveNow = () => ctx().saveMetadata();
+
+// ───────────────────────────── the archive file (1.10) ─────────────────────────────
+
+const arch = { story: null, data: null, loading: null };
+const archiveFile = (sid) => `chronicle-${String(sid).replace(/[^A-Za-z0-9_-]/g, '')}.json`;
+function toBase64(text) {
+    const bytes = new TextEncoder().encode(text);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(bin);
+}
+/** The story's archive as it is on disk now (empty if there's none yet). Throws if it can't be read. */
+async function fetchArchive(sid) {
+    const c = ctx(), url = `user/files/${archiveFile(sid)}`;
+    const v = await fetch('/api/files/verify', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify({ urls: [url] }) });
+    if (!v.ok) throw new Error(`couldn't check the archive (${v.status})`);
+    if (!(await v.json())?.[url]) return C.emptyArchive(sid);
+    const res = await fetch(`/${url}`, { cache: 'no-store' });
+    if (!res.ok) throw new Error(`couldn't read the archive (${res.status})`);
+    const data = await res.json();
+    if (!data || typeof data !== 'object' || !Array.isArray(data.memories)) throw new Error('the archive file is not readable');
+    return data;
+}
+async function uploadArchive(sid, data) {
+    const res = await fetch('/api/files/upload', { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ name: archiveFile(sid), data: toBase64(JSON.stringify(data)) }) });
+    if (!res.ok) throw new Error(`couldn't write the archive (${res.status})`);
+}
+/** This story's archive (loaded once per story; null while loading or when it can't be read). */
+function loadArchive() {
+    const st = getState();
+    if (!st) { arch.story = null; arch.data = null; return Promise.resolve(null); }
+    const sid = C.storyIdOf(st);
+    if (arch.story === sid && (arch.data || arch.loading)) return arch.loading || Promise.resolve(arch.data);
+    arch.story = sid; arch.data = null;
+    arch.loading = fetchArchive(sid)
+        .then((d) => { if (arch.story === sid) arch.data = d; return d; })
+        .catch((e) => { console.warn(LOG, 'archive not loaded', e); return null; })
+        .finally(() => { arch.loading = null; changed({ quiet: false }); });
+    return arch.loading;
+}
+const archiveNow = () => { const st = getState(); return st && arch.story === st.storyId ? arch.data : null; };
+
+/**
+ * Moves what's retired or long settled out of the chat file into the story's archive. The archive is written
+ * (and read back first, so other chapters' and tabs' entries stay) before anything leaves the chat; if it
+ * can't be written, everything stays where it was.
+ */
+let compacting = false;
+async function compact() {
+    if (compacting || busy || !hasChat()) return 0;
+    const st = getState();
+    if (!st) return 0;
+    const cand = C.archiveCandidates(st, { skip: new Set([UI.selectedId?.()].filter(Boolean)) });
+    if (!cand.count) return 0;
+    compacting = true;
+    const id = chatId();
+    try {
+        const sid = C.storyIdOf(st);
+        const next = C.mergeArchive(await fetchArchive(sid), cand, sid);
+        await uploadArchive(sid, next);
+        if (chatId() !== id) return 0;
+        arch.story = sid; arch.data = next;
+        const n = C.dropArchived(getState(), cand);
+        await saveNow();
+        console.log(LOG, `archived ${n} (${cand.memories.length} memories, ${cand.threads.length} threads, ${cand.scenes.length} scenes) to ${archiveFile(sid)}`);
+        changed();
+        return n;
+    } catch (e) {
+        console.warn(LOG, 'archive not written; everything stays in the chat', e);
+        return 0;
+    } finally {
+        compacting = false;
+    }
+}
+let compactTimer = null;
+const compactSoon = (ms = 3000) => { clearTimeout(compactTimer); compactTimer = setTimeout(() => { loadArchive().then(() => compact()).catch(() => {}); }, ms); };
 
 /** Starts Chronicle in this chat. Fresh: everything already in the chat counts as read. */
 async function startState({ fresh = true } = {}) {
@@ -134,6 +236,7 @@ function reconcileNow() {
     const inf = info();
     const live = new Set(inf.map((x) => x.key));
     const n = C.reconcile(st, live);
+    if (C.stampWho(st, inf)) save();
     const folded = C.foldHeld(st, live, C.settlingKeys(inf, buf()));
     if (n || carried || folded) { save(); changed(); }
     return n;
@@ -182,7 +285,15 @@ async function callModel(messages, tokens) {
     if (p && c.ConnectionManagerRequestService) {
         // the profile's preset is left out (it would bring the roleplay's settings); Chronicle sends its own temperature
         const temp = Number(s.temperature);
-        const res = await c.ConnectionManagerRequestService.sendRequest(p.id, messages, tokens, { extractData: true, includePreset: false, stream: false }, Number.isFinite(temp) ? { temperature: temp } : {});
+        let res;
+        try {
+            res = await c.ConnectionManagerRequestService.sendRequest(p.id, messages, tokens, { extractData: true, includePreset: false, stream: false }, Number.isFinite(temp) ? { temperature: temp } : {});
+        } catch (e) {
+            // SillyTavern only says "API request failed"; the reason is underneath
+            const why = e?.cause?.error?.message || e?.cause?.message || (typeof e?.cause === 'string' ? e.cause : '');
+            const chars = messages.reduce((n, m) => n + String(m.content || '').length, 0);
+            throw new Error(`${e?.message || e}${why && why !== e?.message ? `: ${why}` : ''} (${p.name}, about ${Math.round(chars / 4000)}k tokens sent)`, { cause: e });
+        }
         return typeof res === 'string' ? res : (res?.content ?? res?.text ?? '');
     }
     const system = messages.find((m) => m.role === 'system')?.content || '';
@@ -249,19 +360,32 @@ async function run({ all = false, force = false } = {}) {
             }
             // messages deleted while the model was reading don't get memories
             const live = new Set(info().map((x) => x.key));
-            const at = { byNum: b.byNum, newKeys: b.newKeys.filter((k) => live.has(k)), lastNew: b.lastNew, timeOf: (n) => inf[n]?.time || '', absOf: (n) => inf[n]?.abs ?? null, offOf: (n) => inf[n]?.off || 0, zoneOf: (n) => inf[n]?.zone ?? null, names: storyNames() };
+            const at = { byNum: b.byNum, newKeys: b.newKeys.filter((k) => live.has(k)), lastNew: b.lastNew, timeOf: (n) => inf[n]?.time || '', absOf: (n) => inf[n]?.abs ?? null, offOf: (n) => inf[n]?.off || 0, zoneOf: (n) => inf[n]?.zone ?? null, hereOf: (n) => inf[n]?.here || null, names: storyNames(), archived: archiveNow()?.memories || [] };
             if (!at.newKeys.length) continue;
             if (!live.has(b.byNum[at.lastNew])) at.lastNew = Number(Object.keys(b.byNum).reverse().find((n) => at.newKeys.includes(b.byNum[n])));
+            const before = new Map(st.memories.map((m) => [m.id, { len: m.v.length, retired: !!m.retired, created: m.created }]));
             const r = C.applyReading(st, data, at);
             C.unifyNames(st, storyNames());
+            C.stampWho(st, inf);
+            // what this reading wrote: new memories, and ones it changed or brought back
+            const touched = new Map();
+            for (const m of st.memories) {
+                if (m.retired) continue;
+                const was = before.get(m.id);
+                if (!was || was.created !== m.created) touched.set(m.id, { isNew: true });
+                else if (m.v.length > was.len || was.retired) touched.set(m.id, { isNew: false, before: was.len, wasRetired: was.retired });
+            }
             for (const k of at.newKeys) st.done[k] = 1;
             st.lastRun = Date.now();
             st.lastError = null;
             save();
             console.log(LOG, `read #${b.from}–#${b.to}`, r);
             changed();
+            await checkMemories(b, touched);
             await checkThreads(b, inf, at);
+            await detailTimeline();
             await checkTimeline();
+            await checkWho(b);
             rounds++;
             await writeScenes();
         } while ((all || rounds < 2) && !stopFlag && C.pendingIndices(info(), getState(), all ? false : s.holdBack, buf()).length >= (all ? 1 : s.everyN));
@@ -276,6 +400,7 @@ async function run({ all = false, force = false } = {}) {
         changed();
     }
     if (s.autoTidy && !stopFlag) await tidy({ max: 1 });
+    if (!stopFlag) compactSoon(1000);
 }
 
 // ───────────────────────────── tidying ─────────────────────────────
@@ -310,6 +435,7 @@ async function tidy({ max = 1, all = false, inside = false } = {}) {
             if (chatId() !== id) return done;
             const r = C.applyTidy(getState(), t.kind, C.parseJson(raw));
             if (!r) { console.warn(LOG, `tidy of ${t.kind} unreadable`, raw); continue; }
+            C.markTidied(getState(), t.kind);
             console.log(LOG, `tidied ${t.kind}`, r);
             save();
             done++;
@@ -348,6 +474,66 @@ async function checkThreads(b, inf, at) {
     }
 }
 
+/** 1.10.1: after a reading, the memories it wrote, against the same messages: right doer, really new. */
+async function checkMemories(b, touched) {
+    if (!cfg().memoryCheck || stopFlag || !touched.size) return;
+    const id = chatId();
+    const st = getState();
+    const items = st.memories.filter((m) => touched.has(m.id) && !m.pin).map((m) => ({ id: m.id, type: m.type, about: m.about || [], text: C.current(m) }));
+    if (!items.length) return;
+    try {
+        progress.text = `Checking ${items.length} new memor${items.length === 1 ? 'y' : 'ies'}…`;
+        changed();
+        const raw = await callModel(C.memoryCheckRequest({ user: ctx().name1, char: ctx().name2, items, others: C.memoryCheckContext(st, items), batch: b.text }), 1500);
+        if (chatId() !== id) return;
+        const r = C.applyMemoryCheck(getState(), C.parseJson(raw), touched);
+        if (!r) { console.warn(LOG, 'memory check unreadable', raw); return; }
+        console.log(LOG, 'memory check', r);
+        if (r.fixed || r.dropped) { save(); changed(); }
+    } catch (e) {
+        console.warn(LOG, 'memory check failed', e);
+    }
+}
+
+/**
+ * 1.10.3: timeline entries that only say THAT something happened get WHAT happened, from the messages they came
+ * from (one request, up to ~14,000 characters of messages; the rest wait for the next reading).
+ */
+async function detailTimeline() {
+    if (!cfg().timelineDetail || stopFlag) return;
+    const id = chatId();
+    const st = getState();
+    if (!st) return;
+    const byKey = new Map(info().filter((x) => x.usable).map((x) => [x.key, x]));
+    const targets = C.detailTargets(st).filter((e) => byKey.has(e.k));
+    if (!targets.length) return;
+    const msgs = new Map(), pick = [];
+    let size = 0;
+    for (const e of targets) {
+        if (!msgs.has(e.k)) {
+            const x = byKey.get(e.k);
+            const t = x.text.length > 7000 ? `${x.text.slice(0, 7000)} […]` : x.text;
+            if (size && size + t.length > 14000) continue;
+            msgs.set(e.k, `#${x.i} · ${x.name}${x.time ? ` · ${x.time}` : ''}\n${t}`);
+            size += t.length;
+        }
+        pick.push(e);
+        if (pick.length >= 12) break;
+    }
+    try {
+        progress.text = `Adding details to ${pick.length} timeline entr${pick.length === 1 ? 'y' : 'ies'}…`;
+        changed();
+        const raw = await callModel(C.timelineDetailRequest({ user: ctx().name1, char: ctx().name2, entries: pick, messages: [...msgs.values()].join('\n\n') }), 1000);
+        if (chatId() !== id) return;
+        const r = C.applyTimelineDetail(getState(), C.parseJson(raw), pick.map((e) => e.id));
+        if (!r) { console.warn(LOG, 'timeline details unreadable', raw); return; }
+        console.log(LOG, 'timeline details', r);
+        save(); changed();
+    } catch (e) {
+        console.warn(LOG, 'timeline details failed', e);
+    }
+}
+
 /** 1.9: after a reading, the newest timeline entries alone: merge the ones about the same moment. */
 let tlSeen = '';
 async function checkTimeline() {
@@ -373,6 +559,104 @@ async function checkTimeline() {
     }
 }
 
+/**
+ * 1.11: after a reading, who found out about something they weren't there for (and who slept through something).
+ * @returns {boolean} whether the stretch was checked
+ */
+async function checkWho(b) {
+    if (!cfg().whoKnows || !cfg().whoCheck || stopFlag) return false;
+    const id = chatId();
+    const st = getState(), inf = info();
+    if (!st) return false;
+    C.stampWho(st, inf);
+    const mark = () => { const s2 = getState(); s2.whoDone = s2.whoDone || {}; for (const k of b.newKeys) s2.whoDone[k] = 1; save(); };
+    const w = C.whoCandidates(st, inf, b);
+    if (!w.items.length) { mark(); return true; }
+    try {
+        progress.text = `Checking who knows what in #${b.from}–#${b.to}…`;
+        changed();
+        const raw = await callModel(C.whoRequest({ user: ctx().name1, char: ctx().name2, items: w.items, batch: w.text, cast: C.castOf(inf) }), 1500);
+        if (chatId() !== id) return false;
+        const r = C.applyWho(getState(), C.parseJson(raw), { info: info(), b, ids: w.items.map((x) => x.id) });
+        if (!r) { console.warn(LOG, 'knowledge check unreadable', raw); return false; }
+        console.log(LOG, 'knowledge check', r);
+        mark();
+        if (r.learned || r.missed) changed();
+        return true;
+    } catch (e) {
+        console.warn(LOG, 'knowledge check failed', e);
+        return false;
+    }
+}
+/** Stretches of read messages the knowledge check hasn't seen (from before 1.11, or that failed). */
+function nextWhoBatch() {
+    const st = getState(), inf = info();
+    if (!st) return null;
+    const skip = { ...(st.whoDone || {}) };
+    for (const x of inf) if (!st.done[x.key]) skip[x.key] = 1;
+    return C.buildBatch(inf, { done: skip }, { holdBack: false, budget: cfg().budget });
+}
+/** Menu: goes through the messages already read and works out who was told what. */
+async function checkWhoAll() {
+    if (busy) return toastr.info('Chronicle is already reading.', 'Chronicle');
+    const st = getState();
+    if (!st) return toastr.info('Chronicle hasn\'t started in this chat.', 'Chronicle');
+    if (!cfg().whoKnows || !cfg().whoCheck) return toastr.info('Switch on "who knows what" and its check in Chronicle\'s settings first.', 'Chronicle');
+    const n = info().filter((x) => x.usable && st.done[x.key] && !st.whoDone?.[x.key]).length;
+    const again = !n;
+    const total = n || info().filter((x) => x.usable && st.done[x.key]).length;
+    if (!total) return toastr.info('Nothing has been read yet.', 'Chronicle');
+    const chars = info().filter((x) => x.usable && st.done[x.key] && (again || !st.whoDone?.[x.key])).reduce((a, x) => a + x.text.length, 0);
+    const ok = await ctx().Popup.show.confirm('Work out who was told what?', `${again ? 'Every message was checked already; this checks them again. ' : ''}Who was in each scene is already filled in from the tracker. This goes through ${total} messages (about ${Math.max(1, Math.ceil(chars * 1.35 / cfg().budget))} requests to the reading model) to find who was told, read or overheard something later. Memories aren't changed. You can keep chatting meanwhile.`);
+    if (!ok) return;
+    if (again) st.whoDone = {};
+    busy = true; stopFlag = false;
+    const id = chatId();
+    let done = 0, failed = 0;
+    try {
+        let b;
+        while (!stopFlag && (b = nextWhoBatch())) {
+            const good = await checkWho(b);
+            if (chatId() !== id) return;
+            if (good) { done++; failed = 0; continue; }
+            if (++failed >= 2) break;
+        }
+    } finally {
+        busy = false; progress.text = '';
+        changed();
+    }
+    if (failed) toastr.warning("The reading model's answers couldn't be used. What was found so far is kept; run it again to go on from there.", 'Chronicle');
+    else if (!stopFlag) toastr.success('Worked out who was told what.', 'Chronicle');
+}
+
+/** 1.12: asks the reading model which loose memories are details of one thing. @returns proposals, or null */
+async function suggestBundles() {
+    if (busy) { toastr.info('Chronicle is already reading.', 'Chronicle'); return null; }
+    const st = getState();
+    if (!st) return null;
+    const { loose, messages } = C.bundleRequest(st, { user: ctx().name1, char: ctx().name2 });
+    if (loose.length < 3) { toastr.info('There are too few loose memories to bundle.', 'Chronicle'); return null; }
+    busy = true; stopFlag = false;
+    const id = chatId();
+    progress.text = 'Looking for memories that belong together…';
+    changed();
+    try {
+        const raw = await callModel(messages, 2500);
+        if (chatId() !== id || stopFlag) return null;
+        const out = C.readBundles(getState(), C.parseJson(raw), loose, C.castOf(info()));
+        if (!out) { console.warn(LOG, 'bundle answer unreadable', raw); toastr.warning("The reading model's answer couldn't be used. Try again, or pick the memories yourself.", 'Chronicle'); return null; }
+        console.log(LOG, 'bundle proposals', out);
+        return out;
+    } catch (e) {
+        console.warn(LOG, 'bundle request failed', e);
+        toastr.warning(`Couldn't ask for bundles: ${esc(e?.message || e)}`, 'Chronicle');
+        return null;
+    } finally {
+        busy = false; progress.text = '';
+        changed();
+    }
+}
+
 /** Writes histories for finished scenes (a few at a time). */
 async function writeScenes(max = 3) {
     const s = cfg();
@@ -389,7 +673,7 @@ async function writeScenes(max = 3) {
         progress.text = `Writing the scene history for #${sc.start}–#${sc.end}…`;
         changed();
         try {
-            const raw = await callModel(C.sceneRequest({ user: ctx().name1, char: ctx().name2, transcript: C.sceneTranscript(inf, sc) }), 800);
+            const raw = await callModel(C.sceneRequest({ user: ctx().name1, char: ctx().name2, transcript: C.sceneTranscript(inf, sc) }), 1400);
             if (chatId() !== id) return;
             const data = C.parseJson(raw);
             const st2 = getState();
@@ -465,12 +749,13 @@ async function readEarlier(chapters, id) {
                 if (stopFlag) break;
                 progress.text = `Writing scene histories for ${ch.name}: #${sc.start}–#${sc.end}…`;
                 changed();
-                const raw = await callModel(C.sceneRequest({ user: ctx().name1, char: ctx().name2, transcript: C.sceneTranscript(inf, sc) }), 800);
+                const raw = await callModel(C.sceneRequest({ user: ctx().name1, char: ctx().name2, transcript: C.sceneTranscript(inf, sc) }), 1400);
                 if (chatId() !== id) throw new Error('The chat changed while reading; nothing was saved.');
                 const data = C.parseJson(raw);
                 if (data) C.addScene(acc, sc, inf, data);
             }
         }
+        C.stampWho(acc, inf);
         C.settleAll(acc);
     }
     if (stopFlag) throw new Error("Stopped. Nothing from the earlier chapters was saved; run it again when you're ready.");
@@ -501,7 +786,7 @@ async function readEarlierChapters({ ask = true } = {}) {
         C.unifyNames(st, storyNames());
         st.imported = [...new Set([...(st.imported || []), ...chapters.map((x) => x.name)])];
         await saveNow();
-        if (cfg().autoTidy) await tidy({ max: 8, inside: true });
+        // 1.10: no tidy round here (it used to cut the fresh memory down hard); duplicates were skipped while merging
         toastr.success(`Brought in from ${chapters.map((x) => x.name).join(', ')}: ${r.memories} memories, ${r.threads} threads, ${r.events} timeline events, ${r.scenes} scenes.`, 'Chronicle', { timeOut: 10000 });
         return true;
     } catch (e) {
@@ -535,6 +820,106 @@ async function readWholeChat() {
     save();
     await run({ all: true, force: true });
     if (!stopFlag) toastr.success('Chronicle finished reading this chat.', 'Chronicle');
+}
+
+// ───────────────────────────── clear and start over (1.10.4) ─────────────────────────────
+
+const stamp = () => { const d = new Date(), p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`; };
+
+/**
+ * Empties this chat's memory (optionally keeping what you made yourself and the Tracker's timeline entries,
+ * which can't be read again) and reads the chat again. The old memory is saved to a file first, so the clear
+ * can be undone. The cleared chat starts a new archive: the old one stays for other chapters and branches.
+ */
+async function clearMemory() {
+    if (busy) return toastr.info('Stop the reading first.', 'Chronicle');
+    if (!hasChat()) return toastr.warning('Open a one-on-one chat first.', 'Chronicle');
+    const st0 = getState();
+    if (!st0) return toastr.info('There is nothing to clear in this chat.', 'Chronicle');
+    const c = ctx();
+    const isMine = { m: (m) => m.pin || m.origin === 'manual', t: (t) => t.origin === 'manual', e: (e) => e.origin === 'manual' || e.origin === 'import' };
+    const mine = st0.memories.filter(isMine.m).length + st0.threads.filter(isMine.t).length + st0.timeline.filter(isMine.e).length;
+    const trk = st0.timeline.filter((e) => e.origin === 'tracker').length;
+    const ch = c.chatMetadata.chapters;
+    const earlierCh = ch?.n > 1 && ch?.prev;
+    const n = info().filter((x) => x.usable).length;
+    const html = `<h3>Clear Chronicle's memory for this chat?</h3>
+        <p>This removes all ${st0.memories.length} memories, ${st0.threads.length} threads, ${st0.timeline.length} timeline entries and ${st0.scenes.length} scenes${earlierCh ? ', including what was carried over from earlier chapters' : ''}. A copy is saved first, so you can undo it from the menu.</p>
+        <label class="checkbox_label"><input type="checkbox" id="chr_cl_mine" checked><span>Keep what I made myself (${mine}: pinned memories, threads and timeline entries I added)</span></label>
+        <label class="checkbox_label"><input type="checkbox" id="chr_cl_trk" checked><span>Keep the timeline entries from Tracker's Milestones (${trk}; they can't be read again)</span></label>
+        ${earlierCh ? `<label class="checkbox_label"><input type="checkbox" id="chr_cl_earlier" checked><span>Read the earlier chapters again first, so their memory comes back</span></label>` : ''}
+        <label class="checkbox_label"><input type="checkbox" id="chr_cl_read" checked><span>Then read the whole chat again (${n} messages, about ${Math.ceil((n * 1500) / cfg().budget)} requests)</span></label>`;
+    const opt = {};
+    const p = new c.Popup(html, c.POPUP_TYPE.CONFIRM, '', {
+        okButton: 'Clear', cancelButton: 'Cancel',
+        onClosing: (pp) => { const $d = $(pp.dlg); for (const k of ['mine', 'trk', 'earlier', 'read']) opt[k] = !!$d.find(`#chr_cl_${k}`).prop('checked'); return true; },
+    });
+    if ((await p.show()) !== c.POPUP_RESULT.AFFIRMATIVE) return;
+
+    // the copy first: no copy, no clear
+    const backup = `chronicle-backup-${C.storyIdOf(st0)}-${stamp()}.json`;
+    try {
+        const res = await fetch('/api/files/upload', { method: 'POST', headers: c.getRequestHeaders(), body: JSON.stringify({ name: backup, data: toBase64(JSON.stringify(st0)) }) });
+        if (!res.ok) throw new Error(String(res.status));
+    } catch (e) {
+        console.warn(LOG, 'backup failed', e);
+        return toastr.error("Couldn't save a copy of the memory first, so nothing was cleared.", 'Chronicle');
+    }
+
+    const st = C.emptyState();
+    Object.assign(st, { chatId: chatId(), chapterN: ch?.n ?? null, startedAt: Date.now(), backup });
+    st.nextId = { ...st0.nextId };            // new ids never reuse old ones (the copy still has those)
+    st.breaks = { ...(st0.breaks || {}) };    // scene breaks you set by hand
+    st.bundles = (st0.bundles || []).map((b) => ({ ...b })); // the subjects stay, so what's read again is filed under them
+    if (opt.mine) {
+        st.memories = st0.memories.filter(isMine.m).map((m) => ({ ...m, retired: false }));
+        st.threads = st0.threads.filter(isMine.t);
+        st.timeline = st0.timeline.filter(isMine.e);
+    }
+    if (opt.trk) {
+        st.timeline = C.sortTimeline([...st.timeline, ...st0.timeline.filter((e) => e.origin === 'tracker' && !e.hidden)]);
+        st.held = st0.held || [];
+    }
+    st.imported = st0.imported || [];
+    c.chatMetadata[META] = st;
+    arch.story = null; arch.data = null;
+    freshInfo();
+    await saveNow();
+    changed();
+    toastr.success('Memory cleared. "Undo the last clear" in the menu brings it back.', 'Chronicle');
+    if (opt.earlier && !(await readEarlierChapters({ ask: false }))) return;
+    if (opt.read) {
+        const s2 = getState();
+        s2.startKey = null; s2.startTime = null;
+        save();
+        await run({ all: true, force: true });
+        if (!stopFlag) toastr.success('Chronicle finished reading this chat again.', 'Chronicle');
+    }
+}
+
+/** Puts back the memory as it was before the last clear (from the copy saved then). */
+async function restoreCleared() {
+    if (busy) return toastr.info('Stop the reading first.', 'Chronicle');
+    const st = getState();
+    if (!st?.backup) return toastr.info('There is no clear to undo in this chat.', 'Chronicle');
+    const c = ctx();
+    const p = new c.Popup('<h3>Undo the last clear?</h3><p>The memory goes back to how it was before you cleared it. Anything read since then is replaced.</p>', c.POPUP_TYPE.CONFIRM, '', { okButton: 'Undo the clear', cancelButton: 'Cancel' });
+    if ((await p.show()) !== c.POPUP_RESULT.AFFIRMATIVE) return;
+    try {
+        const res = await fetch(`/user/files/${st.backup}`, { cache: 'no-store' });
+        if (!res.ok) throw new Error(String(res.status));
+        const old = C.normalizeState(await res.json());
+        c.chatMetadata[META] = old;
+        arch.story = null; arch.data = null;
+        freshInfo();
+        await saveNow();
+        changed();
+        loadArchive();
+        toastr.success('The memory is back as it was before the clear.', 'Chronicle');
+    } catch (e) {
+        console.warn(LOG, 'restore failed', e);
+        toastr.error(`Couldn't read the saved copy (${st.backup}).`, 'Chronicle');
+    }
 }
 
 // ───────────────────────────── what the story model sees ─────────────────────────────
@@ -574,17 +959,33 @@ function storyText(st) {
     const inf = info();
     const last = inf.filter((x) => x.time).pop();
     const zones = inf.some((x) => x.zoneShift);
-    return C.storyBlock(st, { scenes: s.sceneCount, timeline: s.timelineMax, ownership: ownership(), now: s.relativeTimes ? (last?.time || '') : '', nowAt: s.relativeTimes ? (last?.abs ?? null) : null, zones: s.relativeTimes && zones });
+    return C.storyBlock(st, { scenes: s.sceneCount, olderScenes: Number(s.olderScenes) || 0, timeline: s.timelineMax, ownership: ownership(), now: s.relativeTimes ? (last?.time || '') : '', nowAt: s.relativeTimes ? (last?.abs ?? null) : null, zones: s.relativeTimes && zones, who: s.whoKnows ? C.castOf(inf) : null });
 }
-const recallText = (st) => C.recallBlock(st, recentText(cfg().recallScan), cfg().recallMax, cfg().relativeTimes ? storyNowAt() : '');
+const recallText = (st) => C.recallBlock(st, recentText(cfg().recallScan), cfg().recallMax, cfg().relativeTimes ? storyNowAt() : '', cfg().whoKnows ? C.castOf(info()) : null);
+/** 1.11: what the people in the scene know and don't. */
+function whoText(st) {
+    if (!cfg().whoKnows) return '';
+    const text = recentText(cfg().recallScan);
+    return C.whoBlock(st, info(), { user: ctx().name1, text, items: C.pickFor(st, text, cfg().recallMax) });
+}
+function reminderText() {
+    const s = cfg(), t = s.whoKnows && s.whoRemind ? String(s.whoReminder || '').trim() : '';
+    return t ? (ctx().substituteParams?.(t) ?? t) : '';
+}
 function updateInjection() {
     const c = ctx(), s = cfg();
     const st = s.enabled ? getState() : null;
     if (!st) {
+        c.setExtensionPrompt(KEY_WHO, '', IN_CHAT, 0, false, 0);
+        c.setExtensionPrompt(KEY_REMIND, '', IN_CHAT, 0, false, 0);
         c.setExtensionPrompt(KEY_STORY, '', IN_PROMPT, 0, false, 0);
         c.setExtensionPrompt(KEY_RECALL, '', IN_CHAT, 0, false, 0);
         return;
     }
+    C.stampWho(st, info());
+    const who = whoText(st);
+    c.setExtensionPrompt(KEY_WHO, who, IN_CHAT, 1, false, 0);
+    c.setExtensionPrompt(KEY_REMIND, who ? reminderText() : '', IN_CHAT, 0, false, 0);
     const story = storyText(st);
     if (s.storyWhere === 'chat') c.setExtensionPrompt(KEY_STORY, story, IN_CHAT, Number(s.storyDepth) || 6, false, 0);
     else c.setExtensionPrompt(KEY_STORY, story, IN_PROMPT, 0, false, 0);
@@ -616,6 +1017,7 @@ function newScene() {
 async function tidyAll() {
     if (!getState()) return;
     const n = await tidy({ max: 10, all: true });
+    compactSoon(500);
     toastr.info(n ? `Tidied ${n} list${n === 1 ? '' : 's'}. Tidied-away memories are under "Retired", merged and settled threads under "Resolved", and hidden timeline entries can be shown from the Timeline.` : 'Nothing needed tidying.', 'Chronicle');
 }
 function chatTitle() {
@@ -629,8 +1031,11 @@ const uiApp = {
     ctx, cfg, saveCfg, buf, ownership, getState, save, info, hasChat, chatTitle,
     storyNow, storyNowAt, storyText, recallText, recentText: () => recentText(cfg().recallScan), clockOf: (t) => clockOf(t),
     isBusy: () => busy, progress: () => progress.text, stop: () => { stopFlag = true; toastr.info('Stopping after the current request…', 'Chronicle'); },
-    run: () => run({ force: true }), tidyAll, readWholeChat, readEarlierChapters, earlierPending, newScene,
+    run: () => run({ force: true }), tidyAll, readWholeChat, checkWhoAll, suggestBundles, whoText, reminderText, clearMemory, restoreCleared, readEarlierChapters, earlierPending, newScene,
     start: async () => { await startState({ fresh: true }); changed(); },
+    archive: () => archiveNow(),
+    archiveLoading: () => !!arch.loading,
+    unarchive: (kind, uid) => { const st = getState(), a = archiveNow(); if (!st || !a) return null; const x = C.unarchive(st, a, kind, uid); if (x) save(); return x; },
     importBook: (st) => importMilestoneBook(st), reconcile: () => reconcileNow(), changed,
 };
 const openPanel = (o) => UI.open(o);
@@ -716,7 +1121,7 @@ const api = {
     },
     /** Chapters: everything worth carrying into a recap. */
     readEarlierChapters: () => readEarlierChapters(),
-    recapMaterial: () => { const st = getState(); return st ? C.fullText(st) : ''; },
+    recapMaterial: () => { const st = getState(); return st ? C.fullText(st, archiveNow()) : ''; },
     /** Tracker Styles' Story column: Chronicle draws its sections into `body` and its quick-add bar into `foot`, and keeps them current. */
     mountColumn: (o) => UI.mountColumn(o || {}),
     state: getState, open: (o) => openPanel(o || {}), run: () => run({ force: true }), injection: () => { const st = getState(); return st ? storyText(st) : ''; },
@@ -749,7 +1154,13 @@ function addSettings() {
             <label>A time jump of this many in-story minutes starts a new scene<input class="text_pole" type="number" min="15" max="1440" data-chr="sceneGap"></label>
             <label class="checkbox_label"><input type="checkbox" data-chr="relativeTimes"><span>Show "yesterday", "3 days ago", "in 2 days" next to dates (counted from the tracker's current time)</span></label>
             <label class="checkbox_label"><input type="checkbox" data-chr="timelineCheck"><span>After each reading, merge timeline entries about the same moment</span></label>
+            <label class="checkbox_label"><input type="checkbox" data-chr="timelineDetail"><span>Add the details to timeline entries (what the deal, secret or decision was) while their messages are still in the chat</span></label>
+            <label class="checkbox_label"><input type="checkbox" data-chr="memoryCheck"><span>After each reading, check the new memories (who did it, already recorded)</span></label>
             <label class="checkbox_label"><input type="checkbox" data-chr="threadCheck"><span>After each reading, check the open threads (close what's settled, merge duplicates)</span></label>
+            <label class="checkbox_label"><input type="checkbox" data-chr="whoKnows"><span>Keep track of who knows what (who was there comes from the tracker), and tell the story model what the people in the scene don't know</span></label>
+            <label class="checkbox_label"><input type="checkbox" data-chr="whoCheck"><span>After each reading, find who was told something later (one small request)</span></label>
+            <label class="checkbox_label"><input type="checkbox" data-chr="whoRemind"><span>Remind the story model at the end of the prompt</span></label>
+            <label>The reminder<textarea class="text_pole" rows="4" data-chr="whoReminder"></textarea></label>
             <label class="checkbox_label"><input type="checkbox" data-chr="autoTidy"><span>Tidy up by itself when a list gets long (merge duplicates, drop trivia, shorten)</span></label>
             <label class="checkbox_label"><input type="checkbox" data-chr="trackerTimeline"><span>Tracker's Milestones field reads and adds to Chronicle's timeline</span></label>
             <label class="checkbox_label"><input type="checkbox" data-chr="takeOverBook"><span>When starting in a chat, move its milestone lorebook entry onto the timeline (the entry is switched off, not deleted)</span></label>
@@ -757,6 +1168,7 @@ function addSettings() {
                 <label>Story memory goes<select class="text_pole" data-chr="storyWhere"><option value="prompt">With the character description</option><option value="chat">Inside the chat, at a depth</option></select></label>
                 <label>Depth (when inside the chat)<input class="text_pole" type="number" min="0" max="50" data-chr="storyDepth"></label>
                 <label>Recent scenes shown in full<input class="text_pole" type="number" min="0" max="30" data-chr="sceneCount"></label>
+                <label>Earlier scenes listed by title<input class="text_pole" type="number" min="0" max="20" data-chr="olderScenes"></label>
                 <label>Timeline events shown<input class="text_pole" type="number" min="0" max="200" data-chr="timelineMax"></label>
                 <label>Recalled details: depth<input class="text_pole" type="number" min="0" max="20" data-chr="recallDepth"></label>
                 <label>Recalled details: at most<input class="text_pole" type="number" min="0" max="40" data-chr="recallMax"></label>
@@ -804,6 +1216,8 @@ function registerCommand() {
             else if (cmd === 'run' || cmd === 'read') await run({ force: true });
             else if (cmd === 'all') await readWholeChat();
             else if (cmd === 'earlier') await readEarlierChapters();
+            else if (cmd === 'who') await checkWhoAll();
+            else if (cmd === 'bundles') await UI.suggest();
             else if (cmd === 'scene') newScene();
             else if (cmd === 'window') openPanel({ mode: 'float' });
             else if (cmd === 'full') openPanel({ mode: 'full' });
@@ -811,8 +1225,8 @@ function registerCommand() {
             else if (cmd === 'status') { const st = getState(); return st ? storyText(st) : ''; }
             return '';
         },
-        unnamedArgumentList: [c.SlashCommandArgument.fromProps({ description: 'open, window, full, read, all, earlier, scene, stop or status', typeList: [c.ARGUMENT_TYPE.STRING], isRequired: false })],
-        helpString: 'Chronicle. <code>/chronicle</code> opens it, <code>/chronicle window</code> opens it as a window beside the chat, <code>/chronicle full</code> full screen, <code>/chronicle read</code> reads the waiting messages now, <code>/chronicle all</code> reads the whole chat, <code>/chronicle earlier</code> reads the earlier chapters into this one, <code>/chronicle scene</code> starts a new scene at the latest message, <code>/chronicle stop</code> stops reading, <code>/chronicle status</code> returns what the story model sees.',
+        unnamedArgumentList: [c.SlashCommandArgument.fromProps({ description: 'open, window, full, read, all, earlier, who, bundles, scene, stop or status', typeList: [c.ARGUMENT_TYPE.STRING], isRequired: false })],
+        helpString: 'Chronicle. <code>/chronicle</code> opens it, <code>/chronicle window</code> opens it as a window beside the chat, <code>/chronicle full</code> full screen, <code>/chronicle read</code> reads the waiting messages now, <code>/chronicle all</code> reads the whole chat, <code>/chronicle earlier</code> reads the earlier chapters into this one, <code>/chronicle who</code> works out who was told what, <code>/chronicle scene</code> starts a new scene at the latest message, <code>/chronicle stop</code> stops reading, <code>/chronicle status</code> returns what the story model sees.',
     }));
 }
 
@@ -847,16 +1261,20 @@ jQuery(() => {
         const ev = c.eventTypes;
         c.eventSource.on(ev.MESSAGE_RECEIVED, () => schedule(1500));
         c.eventSource.on(ev.MESSAGE_SENT, () => schedule(3000));
-        for (const e of [ev.MESSAGE_DELETED, ev.MESSAGE_EDITED, ev.MESSAGE_SWIPED, ev.MESSAGE_UPDATED]) if (e) c.eventSource.on(e, reconcileSoon);
+        for (const e of [ev.MESSAGE_DELETED, ev.MESSAGE_EDITED, ev.MESSAGE_SWIPED, ev.MESSAGE_UPDATED]) if (e) c.eventSource.on(e, () => { freshInfo(); reconcileSoon(); });
+        for (const e of [ev.MESSAGE_RECEIVED, ev.MESSAGE_SENT]) if (e) c.eventSource.on(e, freshInfo);
         c.eventSource.on(ev.CHAT_CHANGED, () => {
+            freshInfo();
             clearTimeout(timer);
             stopFlag = busy; // a reading for the old chat is thrown away when it comes back
             reconcileNow();
             updateInjection();
             UI.chatChanged();
             changed();
+            loadArchive();
+            compactSoon(4000);
         });
-        if (ev.GENERATION_AFTER_COMMANDS) c.eventSource.on(ev.GENERATION_AFTER_COMMANDS, (_t, _o, dry) => { if (!dry) { reconcileNow(); updateInjection(); } });
+        if (ev.GENERATION_AFTER_COMMANDS) c.eventSource.on(ev.GENERATION_AFTER_COMMANDS, (_t, _o, dry) => { if (!dry) { freshInfo(); reconcileNow(); updateInjection(); } });
         updateInjection();
         console.log(LOG, 'ready');
     } catch (e) {
