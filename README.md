@@ -13,7 +13,7 @@ Every few messages a cheap model reads what's new in the background and records:
   - *Object:* objects that matter.
   - *Event:* things later replies may refer back to.
 - **Threads:** story arcs and open questions. They open and close by themselves.
-- **Timeline:** key events with in-story dates. Tracker's Milestones field reads and adds to it.
+- **Timeline:** key events with in-story dates. Chronicle finds them itself (1.13); the tracker's panels show them.
 - **Scene histories:** 2 to 4 sentences, written when a scene ends (a time jump, a move somewhere new, or **New scene**).
 
 ## In Tracker Styles' Story column (1.4)
@@ -43,6 +43,10 @@ Each section folds; which are open is remembered.
 - **No re-adding.** A new memory is compared with the active ones and with the retired and archived ones (by type, who it's about and its words, names left out). If it was retired before and the story needs it again, the old one comes back with the new wording instead of a copy being added. A relationship stays one per pair even when a third name is listed.
 - **The archive (1.10).** Retired memories, threads resolved long ago (all but the latest 10) and settled scenes from earlier chapters (all but the latest 20) move out of the chat file into one archive file per story, `data/<user>/user/files/chronicle-<story>.json`, shared by all its chapters, checkpoints and branches. SillyTavern rewrites the whole chat file on every save and copies it into every new chapter, so this keeps saves small. The archive is written first; if that fails, nothing leaves the chat. Archived entries still show under **Retired**, **Resolved** and the Scenes tab, and open with one click. Nothing is ever removed from the archive.
 - **The memory check (1.10.1).** After each reading, a second small request sees only the memories that reading wrote, the same messages and what was already recorded about those people (plus the recent timeline and open threads). It fixes who did what ('"You sang," Loki said' means the listener sang), drops what only repeats something already recorded (an event and a fact about the same moment, a timeline entry in other words) and drops what the messages don't support. A dropped new memory is removed; a dropped update goes back to the earlier wording. Switch it off under the reading settings.
+- **One request for the checks (1.17).** The memory check, who knows what, what's finished (loose ends) and the timeline check used to be four requests after each reading, each sending the same messages again. Now they go as one request: each check keeps its own instructions and answers under its own key, and the messages are sent once. That's three fewer requests per reading on the same local model Scribe uses. Plans stay a request of their own, because in 1.16.1 they came back empty as the last part of the loose-ends request, and so do the timeline details and scene histories.
+  - **Safety net:** a check whose answer is missing or unusable is asked again on its own, the old way. The console shows `combined check` with what each part did, and names any part asked again.
+  - **The risk:** a small model may give a later part less care in a long combined request (the plans lesson). If the checks seem to miss things they used to catch (duplicates kept, threads not closing, nobody learning anything), switch off **Do the checks after a reading in one request** in the settings to go back to one request each.
+  - **Calls per reading, about every 10 messages:** the reading, the combined check, plans, the timeline details when there are new entries, a scene history when a scene ended, and a tidy now and then. That's about 4–6 instead of 7–9. The leak check on new replies is separate, as before.
 - **Long messages are read whole** (up to 9,000 characters; before 1.10.1 everything after 4,000 was cut). The two context messages before a batch are sent as their last 1,500 characters.
 - **Details that outlast the messages (1.10.3).** Timeline entries (mostly the Tracker's Milestones) used to say only that something happened ("Loki agrees to Tony's workshop terms"). After each reading, entries whose messages are still in the chat are rewritten with what it actually was (who agreed to what, the terms, the secret itself), up to 25 words; the original stays as `short`. Scene histories are now up to 160 words with the substance (deal terms, decisions, revelations, news), read from up to 7,000 characters per message, and each gets a one-line gist; earlier scenes go into the prompt as their gist instead of just their title.
 - **Clear and read again (1.10.4).** In the menu. Empties this chat's memory, keeping (if ticked) what you made yourself and the timeline entries from Tracker's Milestones, which can't be read again; then reads the earlier chapters and the whole chat again. A copy is saved first to `user/files/chronicle-backup-<story>-<time>.json`, and **Undo the last clear** puts it back. Deleting messages only removes what still points at them; anything merged, tidied, carried from an earlier chapter or written by the checks doesn't, which is what this is for.
@@ -56,6 +60,7 @@ The story model reads the whole chat, so it tends to let everyone know everythin
 - **Who found out later** comes from the knowledge check, a small request after each reading. A claim only counts if the copied words really are in that message and the person was there or named in it. It also notes who slept through something. **Work out who was told what** in the menu (or `/chronicle who`) does this for messages read earlier.
 - **What the story model gets:** `[known by …]` on each line of the story memory and the recalled details; a **Who knows what** block near the end (since when each person in the scene has been around, what went on without them, what they've learned since, what they haven't been told); and a short reminder at the very end, which you can edit in the settings.
 - **Setting it yourself:** the *Known by* field on a memory, thread, event or scene. Your list replaces the automatic one; empty it to go back. Use it for people who find things out in ways the messages don't show (a telepath).
+- **People on a call (1.13.1).** The tracker lists only who is in the room, so Chronicle finds the people on the line itself, from how they're narrated ("Natasha's voice…", "said Yelena") while a call is going on. They count as there for the call and for nothing before it, and the reminder at the end names anyone who joined in the last few messages.
 - After a merge, only those who knew every part count as knowing it. Delete or swipe the message where someone was told, and they don't know it any more.
 
 **Picking recalled details (1.11).** A match counts for more the rarer it is, so the main characters' names no longer bring back everything filed under them, and the list stops when the matches get weak instead of filling up.
@@ -70,6 +75,34 @@ Several memories that are really one thing (the terms of one contract, how one p
 - **New details** are filed into it by the reader, or because they use the bundle's name (or a keyword of two or more words). Move or take out a memory with the *Bundle* field in its editor.
 - Tidy leaves a bundle's details alone. Relationships and promises can't be bundled; they're always in the prompt already.
 - **Unbundle** puts the details back as separate memories. A repeat that was folded in is under Retired.
+
+## Chapters (1.18)
+
+⋯ → *Next chapter…* (or `/chronicle chapter`) ends the chat and opens a new one. It does what the Chapters extension did, with the memory in the middle:
+
+1. Chronicle reads the last messages and closes what's finished.
+2. **The whole chapter is read once** by the model you pick (it needs a large context) and written up for the lorebook (1.19):
+   - a **page for each main character**, always on: what they know, what they don't know yet, what they're keeping back, what they agreed to and on which terms. There's one page per character, brought up to date each chapter; the version before it stays in the lorebook, switched off.
+   - a **summary** of this chapter only. The newest three are always on, older ones come back on their keywords.
+   - **key scenes**, 4 to 8 longer notes. Each is only sent when one of its keywords comes up.
+3. A review window shows all of it, with the message each line of a page rests on, and which memories go to the **shelf**. Change anything, have a part written again, or stop. Nothing has moved until you press *Start the next chapter*.
+4. The new chat opens with the whole last scene (up to about 8,000 tokens), the same lorebook and settings, and the memory: pinned and important memories, relationships, promises, threads and plans.
+
+**The shelf.** Small unpinned memories (importance 1, unless you pick another level) leave the active list and are kept in the story's archive file with their chapter. They cost nothing until a scene is about them. Then they're recalled like any other memory, with who knows them. If the story changes one, or somebody new is told about it, it comes back to the active list. Memories → *Shelf* lists them; click one to put it back yourself. The finished chapter's chat keeps its whole memory.
+
+**Going back to redo a chapter.** The chapters share one lorebook, so Chronicle filters it for each chat: a chapter never sees its own summary or anything later, and gets the pages as they stood when it began. When you start the next chapter again, the new summary, pages and scenes replace the old ones.
+
+**Original lines.** When a message refers back to something from an earlier chapter ("remember…", or a telling phrase like "sling ring"), up to three passages of the old chat are sent along word for word (about 600 tokens at most; nothing when nothing matches). Settings → *When a message refers back…* switches it off.
+
+With pages in the lorebook, Chronicle's own notes leave out what they already say.
+
+Scenes and timeline entries of a chapter that has its summary aren't sent a second time, except the last few at the start of a new chapter.
+
+⋯ → *Write summaries for earlier chapters* (or `/chronicle summaries`) makes entries for chapters that ended before 1.18. The old chats aren't changed. The old "previously" recap stays on until you say otherwise.
+
+**Scenes somebody missed (off by default).** Settings → *In the chat that's sent, replace older parts…*: when nobody in the scene but your character was there for an older part of the chat, the story model gets Chronicle's notes of it instead of the messages. Only parts Chronicle has read and has notes on, at least 3 messages long, and never the newest 12. Your messages aren't changed. What Chronicle didn't write down is out of the story model's sight while this is on.
+
+**Threads you reopen (1.18.1).** Bring back or reopen a resolved thread and it stays open until you resolve it yourself. No check, tidy or passed date closes it. A due date that lies before the thread began is removed as a misreading.
 
 ## Relative times and deadlines
 
@@ -121,6 +154,12 @@ Every view shares the top bar: chat name, status, the view switcher, **Read now*
 
 The minimized button shows how many things are new since you minimized it, and the next deadline.
 
+**Dates (1.13.2).** Correct a date in the tracker and the memories, timeline entries, threads and scenes from that message follow, at the latest with the next reply. The *When* field (memories, timeline) and *From* / *To* (scenes) set a date by hand; yours then stays as it is. A thread's due date isn't changed for you.
+
+**Chronicle writes the timeline (1.13).** The tracker is no longer asked for milestones in chats Chronicle keeps: the reader finds the turning points itself, up to four per reading. The tracker's panels still show the timeline. To have the tracker's Milestones field add entries as well, as before, switch on "Also let the tracker's Milestones field add entries". Group chats, which Chronicle doesn't keep, still use the tracker's field.
+
+**Timeline entries that say something (1.12.2).** A bare title from the tracker ("The Proposition") is rewritten into a full sentence from its message and the two before it, as soon as the message has settled. Titles that lost their message get it back when the place and time match. A sentence you wrote yourself is never rewritten; changing only an entry's date doesn't count as that. A milestone dated far from its message gets the message's time.
+
 **Editing (1.12.1).** Every card in the memory list has Edit and Duplicate buttons. In the column, the window and on a phone the full editor opens inside the panel; changes save as you leave a field, and *Done* (or Esc) goes back. A duplicate opens for editing, stands beside the original and isn't tied to a message; Tidy merges copies that stay the same.
 
 **The ⋯ menu** is the same in every mode: where Chronicle sits (column, window, full screen) at the top, then *Read*, *Organize*, *Look* and *Start over*.
@@ -131,6 +170,7 @@ The minimized button shows how many things are new since you minimized it, and t
 - `/chronicle read` reads the waiting messages now.
 - `/chronicle all` reads the whole chat.
 - `/chronicle earlier` reads the earlier chapters into this one.
+- `/chronicle chapter` starts the next chapter; `/chronicle prev` and `/chronicle next` open the chapter before or after; `/chronicle summaries` writes summaries for earlier chapters.
 - `/chronicle who` works out who was told what in the messages already read.
 - `/chronicle scene` makes the latest message start a new scene.
 - `/chronicle stop` stops reading.
@@ -142,9 +182,15 @@ The minimized button shows how many things are new since you minimized it, and t
 - **Read once this many messages are waiting:** 4 by default, which is about two exchanges.
 - **A time jump of this many minutes starts a new scene:** 90 by default.
 
+- **Do the checks after a reading in one request:** on by default (1.17). See *One request for the checks* above.
+- **Check each new reply for leaks:** off by default since 1.17.1 (experimental: its first warnings were all false alarms). When a reply shares telling words with a scene one of its characters missed, the reading model is asked whether they give something away. A line it finds is flagged under the reply, with the message it comes from. Nothing is changed or swiped; *It's fine* hides the note. ⋯ → *Check the last reply for leaks* does it by hand.
+- **Check what's finished or out of date:** after each reading, open threads, plans, promises and dated facts are compared with the timeline and the newest messages. Finished ones close (a promise or fact moves to Retired, with how it ended). Plans ("Frigga tells Odin tonight") are listed as *Planned, not done yet*. A memory can have an *Until* date; two story days after it, it retires by itself. ⋯ → *Check what's finished* does it now.
+- **Important memories from earlier chapters, always sent:** 24 by default. In a new chapter (Chapters) the story model can't read the old messages, so carried-over memories of importance 2 or 3 go with every reply instead of waiting to be mentioned.
+- **Mark, in the chat that's sent, the parts somebody in the scene wasn't there for:** on by default. The story model still reads the whole chat, so a note goes in front of each part a present character missed, and another where they come back. Your messages aren't changed. ⋯ → *What the story model sees* lists the notes.
+
 ## Works with
 
-- **Tracker:** a small change to `src/milestoneBook.js`. When Chronicle runs in a chat, the Milestones field reads and writes Chronicle's timeline instead of the lorebook. Without Chronicle, it works as before.
+- **Tracker:** small changes to `src/milestoneBook.js` and `src/generation.js`. When Chronicle runs in a chat, the Milestones field is left out of the tracker request and the panels show Chronicle's timeline. Without Chronicle, it works as before.
 - **Chapters:** a small change to `index.js` and `core.js`, so Chronicle's memory goes into the recap.
 - **Summaryception:** can keep running alongside Chronicle until you trust the scene histories, then be switched off.
 

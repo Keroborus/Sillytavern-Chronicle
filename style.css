@@ -465,3 +465,37 @@ html.chr-resizing #sheld { transition: none !important; }
 .chr-ws .chr-bundle-title small { flex: none; }
 .chr-ws .chr-head-row { row-gap: 8px; margin-bottom: 8px; }
 .chr-ws .chr-chips { margin-bottom: 8px; }
+
+/* 1.16: the note under a reply that seems to give something away */
+.chr-leak { display: flex; align-items: flex-start; gap: 10px; margin: 8px 0 4px; padding: 8px 12px; border-radius: 10px; border: 1px solid color-mix(in srgb, #e0a24a 45%, transparent); background: color-mix(in srgb, #e0a24a 10%, transparent); font-size: 0.88em; line-height: 1.45; }
+.chr-leak > i { margin-top: 3px; color: #e0a24a; }
+.chr-leak-list { flex: 1; min-width: 0; display: grid; gap: 6px; overflow-wrap: anywhere; }
+.chr-leak q { font-style: italic; color: inherit; }
+.chr-leak small { display: block; opacity: 0.8; }
+.chr-leak button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+.chr-leak .chr-leak-go { text-decoration: underline; }
+.chr-leak .chr-leak-ok { flex: none; padding: 3px 10px; border: 1px solid color-mix(in srgb, currentColor 30%, transparent); border-radius: 8px; }
+.chr-leak button:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+
+/* 1.18: chapters (popups) */
+.chr-ch { text-align: left; display: flex; flex-direction: column; gap: 10px; }
+.chr-ch h3, .chr-ch h4 { margin: 0; }
+.chr-ch h4 { margin-top: 8px; }
+.chr-ch h4 small { font-weight: normal; opacity: .75; margin-left: 6px; }
+.chr-ch p.chr-ch-what { margin: 0; opacity: .8; font-size: .92em; }
+.chr-ch-field { display: flex; flex-direction: column; gap: 3px; }
+.chr-ch-field > span { font-size: .92em; opacity: .85; }
+.chr-ch-field textarea { line-height: 1.5; resize: vertical; }
+.chr-ch-list { display: flex; flex-direction: column; gap: 2px; }
+.chr-ch-mem { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px; align-items: start; padding: 7px 4px; border-top: 1px solid var(--SmartThemeBorderColor, #8884); cursor: pointer; }
+.chr-ch-mem input { margin: 3px 0 0; }
+.chr-ch-mem small { display: block; opacity: .65; }
+
+.chr-ch h4 { padding-top: 8px; border-top: 1px solid var(--SmartThemeBorderColor, #8884); }
+.chr-ch-why summary, .chr-ch-scene summary { cursor: pointer; }
+.chr-ch-why p { margin: 6px 0; padding-left: 12px; }
+.chr-ch-why small, .chr-ch-scene summary small { display: block; opacity: .7; margin-top: 2px; }
+.chr-ch-scene { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px; align-items: start; }
+.chr-ch-scene > input { margin: 3px 0 0; }
+.chr-ch-scene details[open] { display: flex; flex-direction: column; gap: 8px; }
+.chr-ch-scene summary small { margin-left: 18px; }

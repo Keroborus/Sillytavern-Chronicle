@@ -3,9 +3,10 @@
     "loading_order": 58,
     "requires": [],
     "optional": [],
+    "generate_interceptor": "chronicle_sceneNotes",
     "js": "index.js",
     "css": "style.css",
     "author": "kiwizilla",
-    "version": "1.12.1",
+    "version": "1.19.1",
     "homePage": ""
 }

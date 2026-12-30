@@ -310,7 +310,15 @@ function moreMenu(st) {
         ${st ? group('Organize', [
         item('tidy', 'fa-broom', 'Tidy up', 'Merge duplicates, drop trivia, shorten long entries (nothing is deleted)'),
         item('suggestb', 'fa-layer-group', 'Suggest bundles', 'Find memories that are details of one thing'),
+        item('ends', 'fa-list-check', 'Check what\'s finished', 'Closes finished threads, plans and promises, updates what\'s out of date, notes new plans'),
         item('whoall', 'fa-ear-listen', 'Work out who was told what'),
+        item('leaks', 'fa-user-secret', 'Check the last reply for leaks', 'Looks for things its characters can\'t know'),
+    ]) : ''}
+        ${st ? group('Chapters', [
+        item('nextch', 'fa-book-open', 'Next chapter…', 'Sums this chapter up, shelves small memories and opens a new chat'),
+        app.chapters.links().prev && item('prevch', 'fa-backward-step', 'Previous chapter'),
+        app.chapters.links().next && item('fwdch', 'fa-forward-step', 'Go to the next chapter'),
+        app.chapters.links().prev && item('sumch', 'fa-scroll', 'Write summaries for earlier chapters', 'One per chapter, into this chat\'s lorebook'),
     ]) : ''}
         ${group('Look', [
         st && item('preview', 'fa-eye', 'What the story model sees'),
@@ -450,9 +458,9 @@ function recentChanges(st, minutes = 30) {
 
 function memCard(m, { compact = false, archived = false } = {}) {
     const pick = !archived && ui.picking, sel = !archived && (pick ? ui.picking.has(m.id) : ui.sel === m.id);
-    return `<button type="button" class="chr-card ${sel ? 'is-sel' : ''} ${m.retired ? 'is-off' : ''} ${m.pin ? 'is-pin' : ''}" style="--tone: ${TONE(m.type)}" ${archived ? `data-arch-mem="${esc(C.uidOf(m))}" title="In the story's archive: click to open it"` : pick ? `data-pick="${m.id}" aria-pressed="${sel}"` : `data-mem="${m.id}"`}>
+    return `<button type="button" class="chr-card ${sel ? 'is-sel' : ''} ${m.retired ? 'is-off' : ''} ${m.pin ? 'is-pin' : ''}" style="--tone: ${TONE(m.type)}" ${archived ? `${m.shelved ? `data-shelf-mem="${esc(C.uidOf(m))}" title="On the shelf: click to put it back in the active list"` : `data-arch-mem="${esc(C.uidOf(m))}" title="In the story's archive: click to open it"`}` : pick ? `data-pick="${m.id}" aria-pressed="${sel}"` : `data-mem="${m.id}"`}>
         <span class="chr-card-text">${pick ? `<i class="fa-regular ${sel ? 'fa-square-check' : 'fa-square'}" aria-hidden="true"></i> ` : ''}${esc(C.current(m))}</span>
-        <span class="chr-meta"><b class="chr-type">${C.TYPE_LABEL[m.type]}</b>${(m.about || []).length ? `<span>${esc(m.about.join(', '))}</span>` : ''}${!compact && m.when ? `<span>${esc(shortDate(m.when))}${rel(C.whenAt(m))}</span>` : ''}${m.imp >= 2 ? `<span class="chr-stars">${'★'.repeat(m.imp)}</span>` : ''}${compact ? '' : whoChip(m)}${m.pin ? `<span>${icon('fa-thumbtack')} pinned</span>` : ''}${m.tidied ? `<span>${m.tidied === 'merged' ? 'merged' : 'tidied away'}</span>` : ''}${archived ? `<span>${icon('fa-box-archive')} archive</span>` : ''}</span>
+        <span class="chr-meta"><b class="chr-type">${C.TYPE_LABEL[m.type]}</b>${(m.about || []).length ? `<span>${esc(m.about.join(', '))}</span>` : ''}${!compact && m.when ? `<span>${esc(shortDate(m.when))}${rel(C.whenAt(m))}</span>` : ''}${m.imp >= 2 ? `<span class="chr-stars">${'★'.repeat(m.imp)}</span>` : ''}${compact ? '' : whoChip(m)}${m.pin ? `<span>${icon('fa-thumbtack')} pinned</span>` : ''}${m.tidied ? `<span>${m.tidied === 'merged' ? 'merged' : 'tidied away'}</span>` : ''}${m.until ? `<span class="chr-due">${icon('fa-regular fa-calendar')} until ${esc(shortDate(m.until))}${rel(m.untilAt)}</span>` : ''}${m.retired && m.done ? `<span>finished: ${esc(m.done.how)}</span>` : m.retired && m.expired ? '<span>its date passed</span>' : ''}${m.shelved ? `<span>${icon('fa-book')} shelf${m.ch ? ` · chapter ${m.ch}` : ''}</span>` : archived ? `<span>${icon('fa-box-archive')} archive</span>` : ''}</span>
     </button>`;
 }
 /** A card in the memory list, with its edit and copy buttons in view. */
@@ -485,7 +493,7 @@ function everythingView(st) {
 
 function memoriesList(st) {
     const f = ui.filter, q = ui.search.toLowerCase(), who = ui.person;
-    const list = st.memories.filter((m) => (f === 'retired' ? m.retired : (!m.retired && (f === 'all' || m.type === f)))
+    const list = st.memories.filter((m) => (f === 'shelf' ? false : f === 'retired' ? m.retired : (!m.retired && (f === 'all' || m.type === f)))
         && (!who || (m.about || []).includes(who))
         && (!q || `${C.current(m)} ${(m.about || []).join(' ')} ${(m.keys || []).join(' ')}`.toLowerCase().includes(q)));
     const counts = Object.fromEntries(C.TYPES.map((t) => [t, st.memories.filter((m) => !m.retired && m.type === t && (!who || (m.about || []).includes(who))).length]));
@@ -493,8 +501,10 @@ function memoriesList(st) {
     const archived = C.archivedOnly(st, app.archive(), 'memories');
     const shownArch = f !== 'retired' ? [] : archived.filter((m) => (!who || (m.about || []).includes(who))
         && (!q || `${C.current(m)} ${(m.about || []).join(' ')} ${(m.keys || []).join(' ')}`.toLowerCase().includes(q)));
-    const archNote = f === 'retired' ? `<p class="chr-muted chr-small">${app.archiveLoading() ? 'Loading the archive…' : archived.length ? `Older retired memories are kept in this story's archive (out of the chat file, shared by all its chapters). Click one to open it; "Bring back" puts it back in the memory.` : ''}</p>` : '';
-    const chips = [['all', 'All', total], ...C.TYPES.map((t) => [t, C.TYPE_LABEL[t], counts[t]]), ['retired', 'Retired', st.memories.filter((m) => m.retired).length + archived.length]]
+    const shelf = C.shelfOf(st, app.archive()), shownShelf = f !== 'shelf' ? [] : shelf.filter((m) => (!who || (m.about || []).includes(who))
+        && (!q || `${C.current(m)} ${(m.about || []).join(' ')} ${(m.keys || []).join(' ')}`.toLowerCase().includes(q)));
+    const archNote = f === 'shelf' ? `<p class="chr-muted chr-small">${st.shelf.length && !app.archive() ? 'Loading the shelf…' : 'Small memories from earlier chapters. They cost nothing until a scene is about them, then they are recalled, with who knows them. Click one to put it back in the active list.'}</p>` : f === 'retired' ? `<p class="chr-muted chr-small">${app.archiveLoading() ? 'Loading the archive…' : archived.length ? `Older retired memories are kept in this story's archive (out of the chat file, shared by all its chapters). Click one to open it; "Bring back" puts it back in the memory.` : ''}</p>` : '';
+    const chips = [['all', 'All', total], ...C.TYPES.map((t) => [t, C.TYPE_LABEL[t], counts[t]]), ['shelf', 'Shelf', shelf.length], ['retired', 'Retired', st.memories.filter((m) => m.retired).length + archived.length]]
         .filter(([k, , n]) => n || k === 'all' || k === f)
         .map(([k, l, n]) => `<button type="button" class="chr-chip ${f === k ? 'on' : ''}" data-filter="${k}" style="--tone: ${C.TYPES.includes(k) ? TONE(k) : 'var(--chr-faint)'}"><span class="chr-dot"></span>${l} <small>${n}</small></button>`).join('');
     return `<div class="chr-head-row">
@@ -502,11 +512,11 @@ function memoriesList(st) {
             ${who ? `<button type="button" class="chr-link" data-person="">${icon('fa-xmark')} everyone</button>` : ''}
             <div class="chr-grow"></div>
             <label class="chr-search">${icon('fa-magnifying-glass')}<input type="search" data-search placeholder="Search names, places, words…" value="${esc(ui.search)}" aria-label="Search memories"></label>
-            ${f === 'retired' || ui.picking ? '' : `<button type="button" class="chr-btn" data-act="pickb" title="Put several memories about one thing together">${icon('fa-layer-group')}<span>Bundle</span></button>`}
+            ${f === 'retired' || f === 'shelf' || ui.picking ? '' : `<button type="button" class="chr-btn" data-act="pickb" title="Put several memories about one thing together">${icon('fa-layer-group')}<span>Bundle</span></button>`}
             <button type="button" class="chr-btn" data-act="addm">${icon('fa-plus')}<span>Memory</span></button>
         </div>
-        <div class="chr-chips">${chips}</div>${archNote}${f === 'retired' ? '' : bundleBar(st)}
-        <div class="chr-list">${[...bundled(st, list, q, who, f), ...shownArch.slice(0, 300).map((m) => memCard(m, { archived: true }))].join('') || '<div class="chr-empty-sm">Nothing here yet.</div>'}</div>`;
+        <div class="chr-chips">${chips}</div>${archNote}${f === 'retired' || f === 'shelf' ? '' : bundleBar(st)}
+        <div class="chr-list">${[...bundled(st, list, q, who, f), ...shownArch.slice(0, 300).map((m) => memCard(m, { archived: true })), ...shownShelf.slice().reverse().map((m) => memCard(m, { archived: true }))].join('') || '<div class="chr-empty-sm">Nothing here yet.</div>'}</div>`;
 }
 
 /** 1.12: the list with each bundle as one card, placed where its newest detail would be. */
@@ -549,11 +559,11 @@ function threadsList(st) {
             ? `<button type="button" data-arch-thread="${esc(C.uidOf(t))}" title="Bring it back from the archive and reopen it">${icon('fa-rotate-left')}</button>`
             : `<button type="button" data-thread="${t.id}" data-op="toggle" title="${t.status === 'open' ? 'Mark resolved' : 'Reopen'}">${icon(t.status === 'open' ? 'fa-check' : 'fa-rotate-left')}</button><button type="button" data-thread="${t.id}" data-op="edit" title="Edit">${icon('fa-pen')}</button><button type="button" data-thread="${t.id}" data-op="del" title="Delete">${icon('fa-trash')}</button>`;
         return `<div class="chr-card is-static ${t.status === 'closed' ? 'is-off' : ''}" style="--tone: var(--chr-t-promise)">
-            <div class="chr-card-head"><span class="chr-card-title">${esc(t.title)}</span><div class="chr-grow"></div>
+            <div class="chr-card-head"><span class="chr-card-title">${t.plan ? `${icon('fa-calendar-check')} Plan: ` : ''}${esc(t.title)}</span><div class="chr-grow"></div>
                 <span class="chr-tools">${tools}</span></div>
             <span class="chr-card-text">${esc(C.current(t))}</span>
             ${t.status === 'closed' ? `<span class="chr-card-text chr-muted"><b>Resolved:</b> ${esc(t.resolution || '')}</span>` : ''}
-            <span class="chr-meta">${t.due ? `<span class="${late ? 'chr-late' : 'chr-due'}">${icon('fa-regular fa-calendar')} ${late ? 'was due' : 'due'} ${esc(shortDate(t.due))}${r ? ` · ${r}` : ''}</span>` : ''}${t.opened ? `<span>opened ${esc(shortDate(t.opened))}</span>` : ''}${t.closed ? `<span>resolved ${esc(shortDate(t.closed))}</span>` : ''}${t.status === 'open' ? whoChip(t) : ''}</span>
+            <span class="chr-meta">${t.due ? `<span class="${late ? 'chr-late' : 'chr-due'}">${icon('fa-regular fa-calendar')} ${late ? 'was due' : 'due'} ${esc(shortDate(t.due))}${r ? ` · ${r}` : ''}</span>` : ''}${t.opened ? `<span>opened ${esc(shortDate(t.opened))}</span>` : ''}${t.closed ? `<span>resolved ${esc(shortDate(t.closed))}</span>` : ''}${t.status === 'open' && t.keep ? `<span title="You opened this again, so Chronicle won't close it by itself">${icon('fa-lock-open')} open until you resolve it</span>` : ''}${t.status === 'open' ? whoChip(t) : ''}</span>
         </div>`;
     };
     const open = sortedOpen(st), closed = st.threads.filter((t) => t.status === 'closed');
@@ -572,7 +582,7 @@ function timelineList(st) {
         <span class="chr-card-text">${esc(e.event)}</span>
         <span class="chr-meta"><span>${origin[e.origin] || ''}</span>${Number.isFinite(e.msg) ? `<span>#${e.msg}</span>` : ''}${whoChip(e)}</span>
     </div>`).join('');
-    return `<div class="chr-head-row"><h2>Timeline</h2><span class="chr-muted">Turning points by in-story date, newest first.${app.cfg().trackerTimeline ? " Tracker's Milestones field reads and adds to this." : ''}</span><div class="chr-grow"></div>
+    return `<div class="chr-head-row"><h2>Timeline</h2><span class="chr-muted">Turning points by in-story date, newest first.${app.cfg().trackerTimeline && app.cfg().trackerMilestones ? " Tracker's Milestones field adds to this too." : ''}</span><div class="chr-grow"></div>
             ${hiddenN ? `<button type="button" class="chr-btn" data-act="showhidden">${ui.showHidden ? 'Hide' : 'Show'} ${hiddenN} hidden</button>` : ''}
             ${hiddenN ? `<button type="button" class="chr-btn" data-act="unhideall" title="Put every hidden entry back on the timeline (Tidy can merge them again, more gently now)">${icon('fa-eye')}<span>Bring all back</span></button>` : ''}
             <button type="button" class="chr-btn" data-act="adde">${icon('fa-plus')}<span>Event</span></button></div>
@@ -605,6 +615,7 @@ function ownersTable() {
 }
 
 /** The right-hand pane: the selected memory's editor, or what the story model sees. */
+const whenLine = (m) => (m.when ? `${esc(shortDate(m.when))}${rel(C.whenAt(m))}${m.whenHand ? ' (set by you)' : ''}` : 'No date');
 function sidePane(st, sheet = false) {
     const m = st.memories.find((x) => x.id === ui.sel);
     if (!m) {
@@ -623,9 +634,12 @@ function sidePane(st, sheet = false) {
         <label class="chr-field"><span>Importance</span><select class="chr-input" data-edit="imp">${[1, 2, 3].map((n) => `<option value="${n}" ${(m.imp || 1) === n ? 'selected' : ''}>${['Small detail', 'Matters for a while', 'Shapes the story'][n - 1]}</option>`).join('')}</select></label>
         ${st.bundles.length && C.canBundle(m) ? `<label class="chr-field"><span>Bundle</span><select class="chr-input" data-edit="bundle"><option value="">None</option>${st.bundles.map((b) => `<option value="${b.id}" ${m?.bundle === b.id ? 'selected' : ''}>${esc(b.title)}</option>`).join('')}</select></label>` : ''}
         <label class="chr-field"><span>Known by</span><input class="chr-input" data-edit="who" value="${esc(whoList(m))}" placeholder="not recorded" title="${esc(WHO_NOTE)}"></label>
+        <label class="chr-field"><span>When</span><input class="chr-input" data-edit="when" value="${esc(m.when || '')}" placeholder="${WHEN_HINT}" title="${esc(WHEN_NOTE)}"></label>
+        <label class="chr-field"><span>Until (if it ends)</span><input class="chr-input" data-edit="until" value="${esc(m.until || '')}" placeholder="No end date" title="A deadline, or when this stops being true. Two story days after it, the memory retires by itself (pinned and story-shaping ones stay)."></label>
+        ${m.retired && m.done ? `<div class="chr-faint chr-small">Finished${m.done.when ? ` ${esc(shortDate(m.done.when))}` : ''}: ${esc(m.done.how)}</div>` : ''}
         ${m.told?.length ? `<div class="chr-faint chr-small">Found out later: ${esc(m.told.map((x) => `${x.n} (${x.how}${x.from ? `, ${x.from}` : ''})`).join(', '))}</div>` : ''}
         <div class="chr-facts">
-            ${m.when ? `<div>${icon('fa-clock')}<span>${esc(m.when)}${rel(C.whenAt(m))}</span></div>` : ''}
+            ${m.when ? `<div>${icon('fa-clock')}<span data-whenline>${whenLine(m)}</span></div>` : ''}
             <div>${icon('fa-reply')}<span>${Number.isFinite(m.msg) ? `From message #${m.msg}${m.v[m.v.length - 1].k == null ? ' (earlier chapter or edited by you)' : ''}` : 'Added by you'}</span></div>
             <div>${icon('fa-arrow-right-to-bracket')}<span>${m.pin || m.type === 'relationship' || m.type === 'promise' || (m.type === 'fact' && m.imp >= 3) ? 'Always in the prompt' : 'In the prompt when its names or keywords come up'}</span></div>
         </div>
@@ -762,7 +776,7 @@ function nowView(st) {
     const now = app.storyNow();
     const open = sortedOpen(st).slice(0, 4);
     const fresh = recentChanges(st, 60).slice(0, 6);
-    const recalled = C.pickUnits(st, app.recentText(), app.cfg().recallMax);
+    const recalled = C.pickUnits(st, app.recentText(), app.cfg().recallMax, undefined, new Set(C.carriedPicks(st, app.carryNow())));
     const freshRow = (x) => {
         if (x.m) return `<div class="chr-card is-static" style="--tone: ${TONE(x.m.type)}"><span class="chr-card-text">${esc(C.current(x.m))}</span><span class="chr-meta"><b class="chr-type">${C.TYPE_LABEL[x.m.type]}</b><span>${x.kind === 'new' ? 'new' : 'updated'}${Number.isFinite(x.m.msg) ? ` · #${x.m.msg}` : ''}</span><span>${ago(x.at)}</span><div class="chr-grow"></div><button type="button" class="chr-link" data-mem="${x.m.id}">Edit</button><button type="button" class="chr-link" data-undo="${x.m.id}" data-undo-kind="${x.kind}">Undo</button></span></div>`;
         if (x.t) return `<div class="chr-card is-static" style="--tone: var(--chr-t-promise)"><span class="chr-card-text">${esc(x.t.title)}${x.kind === 'resolved' && x.t.resolution ? `: ${esc(x.t.resolution)}` : ''}</span><span class="chr-meta"><b class="chr-type">Thread</b><span>${x.kind}</span><span>${ago(x.at)}</span></span></div>`;
@@ -794,6 +808,7 @@ async function memoryForm(m = null) {
         <label>Memory<textarea class="text_pole" id="chr_f_text" rows="4">${esc(m ? C.current(m) : '')}</textarea></label>
         <label>Keywords that bring it back (comma-separated)<input class="text_pole" id="chr_f_keys" value="${esc((m?.keys || []).join(', '))}"></label>
         ${st?.bundles.length ? `<label>Bundle<select class="text_pole" id="chr_f_bundle"><option value="">None</option>${st.bundles.map((b) => `<option value="${b.id}" ${m?.bundle === b.id ? 'selected' : ''}>${esc(b.title)}</option>`).join('')}</select></label>` : ''}
+        <label>When<input class="text_pole" id="chr_f_when" value="${esc(m ? m.when || '' : app.storyNow() || '')}" placeholder="${WHEN_HINT}"><small class="chr-faint">${esc(WHEN_NOTE)}</small></label>
         <label>Known by (names, comma-separated)<input class="text_pole" id="chr_f_who" value="${esc(m ? whoList(m) : '')}"><small class="chr-faint">${esc(WHO_NOTE)}</small></label>
         <label>Importance<select class="text_pole" id="chr_f_imp">${[1, 2, 3].map((n) => `<option value="${n}" ${(m?.imp || 1) === n ? 'selected' : ''}>${['Small detail', 'Matters for a while', 'Shapes the story'][n - 1]}</option>`).join('')}</select></label>
     </div>`;
@@ -804,7 +819,8 @@ async function memoryForm(m = null) {
             if (pp.result !== c.POPUP_RESULT.AFFIRMATIVE) return true;
             const d = pp.dlg, val = (sel) => d.querySelector(sel)?.value ?? '';
             const split = (v) => String(v || '').split(',').map((x) => x.trim()).filter(Boolean);
-            out = { type: val('#chr_f_type'), about: split(val('#chr_f_about')), text: String(val('#chr_f_text')).trim(), keys: split(val('#chr_f_keys')).slice(0, 6), imp: Number(val('#chr_f_imp')) || 1, who: val('#chr_f_who'), bundle: val('#chr_f_bundle') };
+            out = { type: val('#chr_f_type'), about: split(val('#chr_f_about')), text: String(val('#chr_f_text')).trim(), keys: split(val('#chr_f_keys')).slice(0, 6), imp: Number(val('#chr_f_imp')) || 1, who: val('#chr_f_who'), bundle: val('#chr_f_bundle'), when: String(val('#chr_f_when')).trim() };
+            if (badWhen(out.when)) { toastr.warning(badWhen(out.when), 'Chronicle'); return false; }
             if (!out.text) { toastr.warning('The memory needs some text.', 'Chronicle'); return false; }
             return true;
         },
@@ -839,6 +855,23 @@ async function formPopup(title, fields, { need = null, ok = 'Save' } = {}) {
 }
 const dueFields = (due) => ({ id: 'due', label: 'When is it due?', value: due || '', hint: 'Sunday, December 15, 2024, 10:00 PM', note: 'In-story date and time, the way the tracker writes it. Leave it empty for none.' });
 const dueAtOf = (due) => { const w = C.storyMinutes(due); const off = (app.info().filter((x) => x.time).pop()?.off) || 0; return w == null ? null : w + off; };
+
+// 1.13.2: an entry's in-story date, set by hand. A date that can't be read isn't taken.
+const WHEN_HINT = 'Sunday, December 15, 2024, 9:24 PM';
+const WHEN_NOTE = "In-story date and time. Left alone, it follows the tracker when you correct a date there; once you change it, yours stays. Empty it for none.";
+const badWhen = (v) => { const t = String(v ?? '').trim(); return t && C.storyMinutes(t) == null ? `That isn't a date Chronicle can read. Write it like ${WHEN_HINT}.` : ''; };
+/** @returns {boolean} whether it changed */
+function setWhen(x, v, f = 'when', af = 'at') {
+    const t = String(v ?? '').trim();
+    if (t === (x[f] || '')) return false;
+    const bad = badWhen(t);
+    if (bad) { toastr.warning(bad, 'Chronicle'); return false; }
+    const w = C.storyMinutes(t), inf = app.info().filter((y) => y.time);
+    const src = inf.find((y) => y.key === (x.k ?? x.v?.[0]?.k)) || inf[inf.length - 1];
+    x[f] = t; x.whenHand = true;
+    if (w == null) delete x[af]; else x[af] = w + (src?.off || 0);
+    return true;
+}
 
 // 1.11: who knows an entry, as an editable list. Left as it was, the automatic list stays; changed, yours counts; emptied, it goes back to automatic.
 const WHO_NOTE = 'Filled in by itself from who was there and who was told. Change it to set it yourself; empty it to go back to automatic. "nobody" is a list too.';
@@ -881,6 +914,12 @@ function onChange(e) {
         else if (k === 'keys') m.keys = split(v).slice(0, 6);
         else if (k === 'bundle') C.fileInto(st, v || null, [m.id]);
         else if (k === 'who') { setWho(m, v, String(ed.defaultValue || '').trim()); ed.defaultValue = v; }
+        else if (k === 'when') { if (!setWhen(m, v)) ed.value = m.when || ''; const l = ui.root.querySelector('[data-whenline]'); if (l) l.innerHTML = whenLine(m); }
+        else if (k === 'until') {
+            const t = v.trim();
+            if (!t) { delete m.until; delete m.untilAt; m.v[m.v.length - 1].cd = 1; }
+            else if (t !== m.until && !C.setUntil(m, t)) { toastr.warning(badWhen(t) || 'Write a full date, like "Saturday, December 12, 2026".', 'Chronicle'); ed.value = m.until || ''; }
+        }
         else if (k === 'imp') m.imp = Number(v) || 1;
         else if (k === 'type' && C.TYPES.includes(v)) m.type = v;
         m.updated = Date.now();
@@ -938,11 +977,20 @@ async function onClick(e) {
         render();
         return;
     }
+    if ((el = q('[data-shelf-mem]'))) {
+        const m = st ? app.unshelve(el.dataset.shelfMem) : null;
+        if (!m) return;
+        ui.sel = m.id;
+        ui.filter = 'all';
+        toastr.success('Back in the active list.', 'Chronicle');
+        app.changed({ quiet: true });
+        render();
+        return;
+    }
     if ((el = q('[data-arch-thread]'))) {
         const th = st ? app.unarchive('threads', el.dataset.archThread) : null;
         if (!th) return;
-        Object.assign(th, { status: 'open', resolution: '', closed: '', closeK: null, lapsed: false, updated: Date.now() });
-        delete th.merged; delete th.tidied;
+        C.reopenThread(th);
         done();
         return;
     }
@@ -1047,6 +1095,7 @@ async function editMemoryPopup(m) {
     const f = await memoryForm(m);
     if (!f) return;
     setWho(m, f.who, knew);
+    setWhen(m, f.when);
     if (m.retired !== true) C.fileInto(app.getState(), C.canBundle({ type: f.type }) ? f.bundle || null : null, [m.id]);
     Object.assign(m, { type: f.type, about: f.about, keys: f.keys, imp: f.imp, updated: Date.now() });
     if (f.text !== C.current(m) && f.text !== shown) m.v.push({ text: f.text, k: null });
@@ -1063,7 +1112,7 @@ function duplicate(st, id) {
     // where the editor can be seen
     if (!compact() && currentView() !== 'all') setView('all');
     if (!compact()) ui.section = 'memories';
-    if (ui.filter === 'retired') ui.filter = 'all';
+    if (ui.filter === 'retired' || ui.filter === 'shelf') ui.filter = 'all';
     done();
     render();
     const box = ui.root?.querySelector('[data-edit="text"]');
@@ -1076,7 +1125,7 @@ async function memOp(st, op) {
     if (!m) return;
     if (op === 'dup') return duplicate(st, m.id);
     if (op === 'pin') m.pin = !m.pin;
-    else if (op === 'retire') { m.retired = !m.retired; if (!m.retired) { delete m.tidied; delete m.mergedInto; } }
+    else if (op === 'retire') { m.retired = !m.retired; if (!m.retired) { delete m.tidied; delete m.mergedInto; delete m.done; delete m.doneK; if (m.expired) { delete m.expired; delete m.until; delete m.untilAt; m.v[m.v.length - 1].cd = 1; } } }
     else if (op === 'del') {
         if (!(await app.ctx().Popup.show.confirm('Delete this memory?', 'It will be gone for good. (Retire keeps it out of the prompt but lets you bring it back.)'))) return;
         st.memories.splice(st.memories.indexOf(m), 1);
@@ -1103,8 +1152,9 @@ async function threadOp(st, id, op) {
         if (th.status === 'open') {
             const res = await textPopup('How did it resolve?', '', 3);
             if (res == null) return;
-            Object.assign(th, { status: 'closed', resolution: res, closed: app.storyNow(), closeK: null });
-        } else { Object.assign(th, { status: 'open', resolution: '', closed: '', closeK: null, lapsed: false }); delete th.merged; }
+            Object.assign(th, { status: 'closed', resolution: res, closed: app.storyNow(), closeK: null, updated: Date.now() });
+            delete th.keep;
+        } else C.reopenThread(th);
     } else if (op === 'edit') {
         const f = await formPopup('Thread', [
             { id: 'title', label: 'Name', value: th.title },
@@ -1116,7 +1166,7 @@ async function threadOp(st, id, op) {
         if (!f) return;
         setWho(th, f.who);
         th.title = f.title || th.title;
-        if (f.due !== (th.due || '')) { th.due = f.due; th.dueAt = f.due ? dueAtOf(f.due) : null; }
+        if (f.due !== (th.due || '')) { th.due = f.due; th.dueAt = f.due ? dueAtOf(f.due) : null; th.dueHand = !!f.due; }
         if (f.text && f.text !== C.current(th)) th.v.push({ text: f.text, k: null });
         if (th.status === 'closed' && f.res != null) th.resolution = f.res;
     }
@@ -1137,8 +1187,9 @@ async function eventOp(st, id, op) {
         ], { need: 'event' });
         if (!f) return;
         setWho(ev, f.who);
-        if (f.when !== ev.when) { ev.when = f.when; const w = C.storyMinutes(f.when); ev.at = w == null ? null : w + ((app.info().filter((x) => x.time).pop()?.off) || 0); }
-        Object.assign(ev, { event: f.event, k: null });
+        setWhen(ev, f.when);
+        // your wording stays as it is; a changed date alone keeps the entry tied to its message, so it can still get its details
+        if (f.event !== ev.event) Object.assign(ev, { event: f.event, k: null, hand: true });
         st.timeline = C.sortTimeline(st.timeline);
     }
     done();
@@ -1152,11 +1203,14 @@ async function sceneOp(st, id, op) {
         const f = await formPopup('Scene history', [
             { id: 'title', label: 'Title', value: s.title },
             { id: 'where', label: 'Where', value: s.where || '' },
+            { id: 'from', label: 'From', value: s.from || '', hint: WHEN_HINT },
+            { id: 'to', label: 'To', value: s.to || '', hint: WHEN_HINT, note: WHEN_NOTE },
             { id: 'text', label: 'What happened', value: s.text, rows: 7 },
             { id: 'who', label: 'Known by', value: whoList(s), hint: 'Loki, Cass', note: WHO_NOTE },
         ], { need: 'text' });
         if (!f) return;
         setWho(s, f.who);
+        setWhen(s, f.from, 'from', 'fromAt'); setWhen(s, f.to, 'to', 'toAt');
         Object.assign(s, { title: f.title || s.title, where: f.where, text: f.text, settled: true });
     }
     done();
@@ -1186,6 +1240,12 @@ async function act(a, st) {
     if (a === 'makeb') return makeBundle();
     if (a === 'suggestb') return suggest();
     if (a === 'whoall') return app.checkWhoAll();
+    if (a === 'ends') return app.checkEndsNow();
+    if (a === 'nextch') return app.chapters.openNext();
+    if (a === 'prevch') return app.chapters.goTo('prev');
+    if (a === 'fwdch') return app.chapters.goTo('next');
+    if (a === 'sumch') return app.chapters.summarizeEarlier();
+    if (a === 'leaks') return app.checkLeaksNow();
     if (a === 'clear') return app.clearMemory();
     if (a === 'restore') return app.restoreCleared();
     if (a === 'readearlier') return app.readEarlierChapters();
@@ -1194,7 +1254,7 @@ async function act(a, st) {
     if (a === 'importbook') { if (st) { await app.importBook(st); done(); } return; }
     if (a === 'preview') {
         const story = st ? app.storyText(st) : '', recall = st ? app.recallText(st) : '', who = st ? app.whoText(st) : '';
-        await c.Popup.show.text('What the story model sees', `<div class="chr-preview"><h4>Story memory</h4><pre>${esc(story || '(empty)')}</pre><h4>Recalled details</h4><pre>${esc(recall || '(nothing mentioned right now)')}</pre>${who ? `<h4>Who knows what</h4><pre>${esc(who)}</pre><h4>The reminder at the end</h4><pre>${esc(app.reminderText() || '(off)')}</pre>` : ''}</div>`, { wide: true, large: true });
+        await c.Popup.show.text('What the story model sees', `<div class="chr-preview"><h4>Story memory</h4><pre>${esc(story || '(empty)')}</pre><h4>Recalled details</h4><pre>${esc(recall || '(nothing mentioned right now)')}</pre>${who ? `<h4>Who knows what</h4><pre>${esc(who)}</pre><h4>The reminder at the end</h4><pre>${esc(app.reminderText() || '(off)')}</pre>${app.sceneNoteText() ? `<h4>Notes placed in the chat</h4><pre>${esc(app.sceneNoteText())}</pre>` : ''}` : ''}</div>`, { wide: true, large: true });
         return;
     }
     if (a === 'addown' || a === 'resetown') {
@@ -1210,6 +1270,7 @@ async function act(a, st) {
         const s2 = app.getState();
         const m = { id: `m${s2.nextId.m++}`, origin: 'manual', type: f.type, about: f.about, keys: f.keys, imp: f.imp, when: app.storyNow(), at: app.storyNowAt(), msg: null, v: [{ text: f.text, k: null }], created: Date.now(), updated: Date.now() };
         setWho(m, f.who, '');
+        setWhen(m, f.when);
         s2.memories.push(m);
         if (f.bundle) C.fileInto(s2, f.bundle, [m.id]);
         ui.sel = compact() ? null : m.id;
@@ -1311,7 +1372,7 @@ function renderColumn(c = col) {
     }).join('') + (threads.length > upMax ? `<button type="button" class="chr-link chr-colmore" data-col="open" data-section="threads">${threads.length - upMax} more in Chronicle</button>` : '');
     // in play: pinned first, then what the last messages bring back
     const pinned = [...st.bundles.filter((b) => b.pin).map((b) => ({ b, ms: C.bundleParts(st, b) })), ...C.activeMemories(st).filter((m) => m.pin && !C.bundleOf(st, m)?.pin).map((m) => ({ m, ms: [m] }))];
-    const recalled = C.pickUnits(st, app.recentText(), app.cfg().recallMax);
+    const recalled = C.pickUnits(st, app.recentText(), app.cfg().recallMax, undefined, new Set(C.carriedPicks(st, app.carryNow())));
     const play = (c.dock ? pinned : [...pinned, ...recalled])
         .slice(0, 10).map(({ b, m, ms }) => {
         if (b) return `<div class="chr-colmem" style="--tone: var(--chr-t-fact)">

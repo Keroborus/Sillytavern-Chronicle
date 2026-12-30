@@ -65,10 +65,11 @@ export function emptyState() {
     return {
         v: 2, chatId: null, chapterN: null, startKey: null, startedAt: null,
         nextId: { m: 1, t: 1, e: 1, s: 1, b: 1 },
-        done: {}, breaks: {},
+        done: {}, breaks: {}, leaks: {},
         bundles: [], // 1.12: { id, title, keys, pin }; the details are memories with `bundle`
         memories: [], threads: [], timeline: [], scenes: [],
         held: [], // tracker milestones for messages that are still settling (see holdReported)
+        shelf: [], // 1.18: uids of this chat's shelved memories; the memories themselves are in the story's archive file
         lastRun: null, lastError: null, imported: [],
     };
 }
@@ -79,8 +80,8 @@ export function normalizeState(st) {
     const out = st && typeof st === 'object' ? st : {};
     for (const [k, v] of Object.entries(emptyState())) if (!(k in out)) out[k] = v;
     out.nextId = Object.assign({ m: 1, t: 1, e: 1, s: 1, b: 1 }, out.nextId);
-    for (const k of ['done', 'breaks']) if (!out[k] || typeof out[k] !== 'object' || Array.isArray(out[k])) out[k] = {};
-    for (const k of ['memories', 'threads', 'timeline', 'scenes', 'imported', 'held', 'bundles']) if (!Array.isArray(out[k])) out[k] = [];
+    for (const k of ['done', 'breaks', 'leaks']) if (!out[k] || typeof out[k] !== 'object' || Array.isArray(out[k])) out[k] = {};
+    for (const k of ['memories', 'threads', 'timeline', 'scenes', 'imported', 'held', 'bundles', 'shelf']) if (!Array.isArray(out[k])) out[k] = [];
     const bids = new Set(out.bundles.map((b) => b.id));
     for (const m of out.memories) if (m.bundle && !bids.has(m.bundle)) delete m.bundle;
     // 1.10.1: a list shape copied into the text ("due Monday… | …") is cut off where it's already stored
@@ -214,8 +215,10 @@ export function storyClock(info) {
 
 /** The chat as Chronicle reads it: one entry per message, with its key, tracker time and place. */
 export function readChat(chat, userName = 'User') {
-    return fillPresence(storyClock((chat || []).map((m, i) => {
-        const t = m?.tracker && typeof m.tracker === 'object' ? m.tracker : {};
+    return addCallers(addLeavers(fillPresence(storyClock((chat || []).map((m, i) => {
+        // 2026-12-24: through Scribe when it's there (same shape), else Tracker Enhanced's message.tracker
+        const raw = globalThis.Scribe?.trackerOf ? globalThis.Scribe.trackerOf(m) : m?.tracker;
+        const t = raw && typeof raw === 'object' ? raw : {};
         const text = String(m?.mes ?? '');
         return {
             i, key: messageKey(m),
@@ -230,7 +233,7 @@ export function readChat(chat, userName = 'User') {
             elapsedText: typeof t.TimeElapsed === 'string' ? t.TimeElapsed : '',
             elapsed: parseElapsed(t.TimeElapsed),
         };
-    })));
+    })))), userName);
 }
 /** The running-clock time of a message (by its key), or null. */
 export const absOfKey = (info, k) => (k == null ? null : info.find((x) => x.key === k)?.abs ?? null);
@@ -266,6 +269,8 @@ export function reconcile(st, liveKeys) {
         if (t.status === 'closed' && !ok(t.closeK)) { t.status = 'open'; t.resolution = ''; t.closed = ''; t.closeK = null; delete t.merged; changed++; }
         return t.v.length > 0;
     });
+    // 1.16: finished because of a message that's gone: not finished after all
+    for (const m of st.memories) if (m.done && !ok(m.doneK)) { m.retired = false; delete m.done; delete m.doneK; changed++; }
     const tl = st.timeline.length;
     st.timeline = st.timeline.filter((e) => ok(e.k));
     changed += tl - st.timeline.length;
@@ -291,12 +296,37 @@ export function reconcile(st, liveKeys) {
     return changed;
 }
 
+/** 1.15: chapters begun before memories were marked `carried`: the ones without a message in this chat came from earlier. @returns how many */
+export function markCarried(st) {
+    if (st.carriedV || !(st.chapterN > 1)) return 0;
+    st.carriedV = 1;
+    let n = 0;
+    for (const m of st.memories) if (!m.carried && m.v[0]?.k == null) { m.carried = true; n++; }
+    return n;
+}
+/**
+ * 1.15: the carried-over memories sent with every reply. In the chapter they come from, the story model could still read
+ * the messages; here a memory is all it has, so the important ones can't wait to be mentioned. Most important, then newest.
+ */
+export function carriedPicks(st, max = 24) {
+    if (!(max > 0)) return [];
+    const pinnedB = new Set((st.bundles || []).filter((b) => b.pin).map((b) => b.id));
+    const all = activeMemories(st).map((m, i) => ({ m, i })).filter(({ m }) => m.carried && !m.shelved && (m.imp || 1) >= 2 && !ALWAYS(m) && !pinnedB.has(m.bundle));
+    return all.sort((a, b) => b.m.imp - a.m.imp || b.i - a.i).slice(0, max).sort((a, b) => a.i - b.i).map((x) => x.m);
+}
+
 /** Makes everything permanent: used when a new chapter starts and the old messages are no longer in the chat. */
 export function settleAll(st) {
     // milestones still settling are kept: their messages were copied into the new chapter as read
     for (const h of st.held.splice(0)) addReported(st, h.reported, null, h.msg, h.off, h.zone);
-    for (const m of st.memories) for (const x of m.v) x.k = null;
-    for (const t of st.threads) { for (const x of t.v) x.k = null; if (t.closeK) t.closeK = null; }
+    for (const m of st.memories) { m.carried = true; if (m.doneK) m.doneK = null; for (const x of m.v) { if (x.k) x.k0 = x.k; x.k = null; } }
+    st.carriedV = 1;
+    // 1.18: which chapter each entry comes from, and who was met in it (shelved memories no longer say)
+    const ch = st.chapterN ?? 1;
+    for (const x of [...st.memories, ...st.threads, ...st.timeline, ...st.scenes]) x.ch ??= ch;
+    st.chV = 1;
+    st.met = unionWho(st.met || [], ...st.memories.flatMap((m) => m.v.map((v) => v.p || [])));
+    for (const t of st.threads) { for (const x of t.v) { if (x.k) x.k0 = x.k; x.k = null; } if (t.closeK) t.closeK = null; }
     for (const e of st.timeline) e.k = null;
     for (const s of st.scenes) s.settled = true;
     for (const x of [...st.memories, ...st.threads, ...st.timeline, ...st.scenes]) for (const y of [...(x.told || []), ...(x.missed || [])]) y.k = null;
@@ -390,6 +420,8 @@ export function mentions(text, phrase) {
 }
 
 export const current = (item) => item.v[item.v.length - 1]?.text ?? '';
+/** "has not told her", "doesn't know": what somebody is unaware of is never a small detail. */
+export const UNTOLD_RE = /\b(?:has|have|had|does|do|did)(?:n['’]t| not| never)(?: yet| ever| actually)? (?:tell|told|know|known|learn|learned|realize|realized|reveal|revealed)\b|\b(?:is|are|was|were) (?:unaware|not aware)\b/i;
 export const activeMemories = (st) => st.memories.filter((m) => !m.retired);
 const ALWAYS = (m) => m.pin || m.type === 'relationship' || m.type === 'promise' || (m.type === 'fact' && m.imp >= 3);
 
@@ -421,12 +453,12 @@ const stems = (s) => new Set([...words(s)].map(stemOf).filter((w) => w.length > 
  * while a name, keyword or pair of words few memories share does. Newer and more important ones win ties, close
  * repeats of one already picked count for less, and the list ends where the matches get weak instead of being filled up.
  */
-export function pickUnits(st, text, max = 12, skip = ALWAYS) {
+export function pickUnits(st, text, max = 12, skip = ALWAYS, sent = null) {
     // 1.12: a bundle is one thing: its details are looked at together, take one place, and come back together
     const pinnedB = new Set((st.bundles || []).filter((b) => b.pin).map((b) => b.id));
     const docs = [], byB = new Map();
     for (const m of activeMemories(st)) {
-        if ((skip && skip(m)) || (skip && pinnedB.has(m.bundle))) continue;
+        if ((skip && skip(m)) || (skip && pinnedB.has(m.bundle)) || sent?.has(m)) continue;
         const b = m.bundle ? bundleOf(st, m) : null;
         if (!b) { docs.push({ m, ms: [m], imp: m.imp || 1 }); continue; }
         let u = byB.get(b.id);
@@ -524,7 +556,7 @@ export function fileInto(st, id, ids) {
 export function duplicateMemory(st, m) {
     const k = knowersOf(m, []), now = Date.now();
     const copy = {
-        id: newId(st, 'm'), origin: 'manual', type: m.type, about: [...(m.about || [])], keys: [...(m.keys || [])], imp: m.imp || 1,
+        id: newId(st, 'm'), origin: 'manual', ...(m.whenHand ? { whenHand: true } : {}), type: m.type, about: [...(m.about || [])], keys: [...(m.keys || [])], imp: m.imp || 1,
         when: m.when || '', at: m.at ?? null, msg: null, ...(m.bundle ? { bundle: m.bundle } : {}),
         ...(Array.isArray(m.whoHand) ? { whoHand: [...m.whoHand] } : {}),
         v: [{ text: current(m), k: null, ...(k ? { p: [...k], pf: 1 } : {}) }], created: now, updated: now,
@@ -613,11 +645,33 @@ function bundleLines(b, ms, cast) {
  * The reader is asked about past-due threads first; this catches the ones it never settles.
  * @returns {number} how many were closed
  */
+/**
+ * 1.18.1: a due date that lies before the thread even began was misread ("until the equinox" became last September).
+ * The date goes; a thread it had closed opens again. A date set by hand is left alone.
+ */
+export function fixDueDates(st) {
+    let n = 0;
+    for (const t of st.threads) {
+        if (!t.due || t.dueHand || (t.status !== 'open' && !t.lapsed)) continue;
+        const due = storyMinutes(t.due), began = storyMinutes(t.opened);
+        if (due == null || began == null || due >= began - 1440) continue;
+        Object.assign(t, { due: '', dueAt: null, updated: Date.now() });
+        if (t.status === 'closed') Object.assign(t, { status: 'open', resolution: '', closed: '', closeK: null, lapsed: false });
+        n++;
+    }
+    return n;
+}
+/** 1.18.1: opened again by the user: from here on only the user closes it. */
+export function reopenThread(t) {
+    Object.assign(t, { status: 'open', resolution: '', closed: '', closeK: null, lapsed: false, keep: true, updated: Date.now() });
+    delete t.merged; delete t.tidied;
+    return t;
+}
 export function lapseThreads(st, nowAt, hours = 48) {
     if (nowAt == null) return 0;
     let n = 0;
     for (const t of st.threads) {
-        if (t.status !== 'open' || t.dueAt == null || nowAt - t.dueAt < hours * 60) continue;
+        if (t.status !== 'open' || t.keep || t.dueAt == null || nowAt - t.dueAt < hours * 60) continue;
         Object.assign(t, { status: 'closed', lapsed: true, resolution: 'Lapsed: its time passed without it coming up again.', closed: null, closeK: null, updated: Date.now() });
         n++;
     }
@@ -672,12 +726,12 @@ export function applyThreadCheck(st, data, k = null, when = '') {
         if (!t || t.status !== 'open') continue;
         const action = String(x.action || '').toLowerCase();
         if (action === 'close') {
-            if (!(Number(x.msg) >= 0) || x.msg === null || x.msg === '') continue;   // no evidence, no close
+            if (t.keep || !(Number(x.msg) >= 0) || x.msg === null || x.msg === '') continue;   // no evidence, no close
             Object.assign(t, { status: 'closed', resolution: clampText(str(x.resolution, 2000), LIMITS.resolution) || 'Settled.', closed: when, closeK: k, updated: now });
             r.closed++;
         } else if (action === 'merge') {
             const into = open.get(x.into);
-            if (!into || into === t || into.status !== 'open') continue;
+            if (t.keep || !into || into === t || into.status !== 'open') continue;
             mergeWho(into, [into, t]);
             if (!into.due && t.due) Object.assign(into, { due: t.due, dueAt: t.dueAt });
             Object.assign(t, { status: 'closed', merged: into.id, resolution: `Merged into "${into.title}".`, closed: when, closeK: k, updated: now });
@@ -696,13 +750,47 @@ export function timelineCheckRequest(st, { user, char, n = 25 }) {
     const list = visibleTimeline(st).slice(-n).map((e) => `${e.id} | ${e.when || 'no date'} | ${e.event}`).join('\n');
     const system = `You look after the timeline of a long roleplay between ${user} (played by the user) and ${char} (played by the AI). Two sources add to it and often name the same development twice in different words.
 
-Find entries that are about the same moment or the same development (the same decision, the same challenge, the same first), however they're worded, and merge each such group into one entry: 5–25 words, past tense, saying what it actually was (the terms of a deal, what was decided, what was revealed), not just that it happened, no date in the text, keeping every specific from the group, with the most accurate time from the group copied exactly.
+Find entries that are about the same moment or the same development (the same decision, the same challenge, the same first), however they're worded, and merge each such group into one entry: 12–40 words, past tense, saying what it actually was (the terms of a deal, what was decided, what was revealed), not just that it happened, no date in the text, keeping every specific from the group, with the most accurate time from the group copied exactly.
 
 Leave everything else alone. Don't merge things that merely happened on the same day, and don't drop anything.
 
-Return ONLY JSON: {"merge": [{"ids": ["e12", "e15"], "event": "<5–25 words>", "when": "<one of the group's times>"}]}
+Return ONLY JSON: {"merge": [{"ids": ["e12", "e15"], "event": "<12–40 words>", "when": "<one of the group's times>"}]}
 Return {"merge": []} when there's nothing to merge.`;
     return [{ role: 'system', content: system }, { role: 'user', content: `# The newest timeline entries\n${list}\n\nReturn only the JSON object.` }];
+}
+
+/**
+ * 1.17.0: the checks after a reading as one request. Each check keeps its own instructions and its own answer
+ * shape; the messages they all read are sent once, at the end. `checkPart` turns one check's request (built with
+ * BATCH_MARK as its messages) into a part: its instructions, with "Return ONLY JSON:" pointed at its key, and its
+ * data, with the messages taken out. Plans stay a request of their own: in 1.16.1, as the last part of the
+ * loose-ends request, they came back empty.
+ */
+export const BATCH_MARK = '\u0001BATCH\u0001';
+export function checkPart(key, messages, empty) {
+    const sys = String(messages[0]?.content || ''), usr = String(messages[1]?.content || '');
+    const system = sys.replace(/Return ONLY JSON:\s*/, `Your answer for this check goes under "${key}": `);
+    const data = usr.replace(/\s*Return only the JSON object\.\s*$/, '').replace(/\s*# The (?:latest )?messages\n\u0001BATCH\u0001/, '').trim();
+    return { key, system, data, empty };
+}
+export function combinedCheckRequest(parts, { user, char, batch }) {
+    const n = parts.length, keys = parts.map((p) => `"${p.key}"`).join(', ');
+    const skeleton = `{${parts.map((p) => `"${p.key}": ${JSON.stringify(p.empty)}`).join(', ')}}`;
+    const system = `You do ${n} separate checks on the records of a long roleplay between ${user} (played by the user) and ${char} (played by the AI). The checks share the same messages, given once at the end. Do each check by its own rules, as if it were the only one, and answer every one.
+
+${parts.map((p, i) => `=== Check ${i + 1} of ${n}: "${p.key}" ===\n${p.system}`).join('\n\n')}
+
+=== How to answer ===
+Return ONLY one JSON object with exactly these ${n} keys, in this order: ${keys}. Each holds that check's answer, in the shape its check asks for. Give every key, even when a check finds nothing; then its answer is the empty one: ${skeleton}`;
+    const userMsg = `${parts.map((p, i) => `=== For check ${i + 1}: "${p.key}" ===\n${p.data || '(nothing)'}`).join('\n\n')}\n\n=== The messages (for every check) ===\n${batch || '(none)'}\n\nReturn only the JSON object, with all ${n} keys: ${keys}.`;
+    return [{ role: 'system', content: system }, { role: 'user', content: userMsg }];
+}
+/** A part's answer from the combined reply: the object itself, or a bare list put back under its list key. */
+export function partAnswer(data, part) {
+    if (!data || typeof data !== 'object' || !(part.key in data)) return null;
+    const v = data[part.key];
+    if (Array.isArray(v)) { const k = Object.keys(part.empty)[0]; return k ? { [k]: v } : null; }
+    return v && typeof v === 'object' ? v : null;
 }
 
 /**
@@ -778,20 +866,40 @@ export function applyMemoryCheck(st, data, touched) {
  */
 export function timelineDetailRequest({ user, char, entries, messages }) {
     const list = entries.map((e) => `${e.id} | ${e.when || 'no date'} | ${e.event}`).join('\n');
-    const system = `You add the details to timeline entries of a long roleplay between ${user} (played by the user) and ${char} (played by the AI). Each entry below says THAT something happened; the messages say WHAT. Long after these messages are gone, the entry is all that's left, so rewrite each one to carry the substance:
+    const system = `You add the details to timeline entries of a long roleplay between ${user} (played by the user) and ${char} (played by the AI). Each entry below says THAT something happened, often as a bare title; the messages say WHAT. Long after these messages are gone, the entry is all that's left, so rewrite each one into a sentence that still makes sense to someone who never read them:
 
 - A deal or agreement: who agreed to what, the terms, any date ("Loki agreed to meet Tony in the workshop on Wednesday to review press coverage of Evie's upbringing").
 - A confession, secret or revelation: what it actually was.
 - A decision, plan, gift, message or news: what exactly, from or to whom.
 
-5–25 words, past tense, names instead of pronouns, no date in the text. Use only what the messages say; if they don't show more than the entry already says, leave that entry out.
+Say who did what to whom, the terms or the exact content, and why, when the messages give it.
+Useless: "Loki's Proposition", "Ana's Pledge", "The Ring Returned", "A deal is struck".
+Useful: "Ana offered Tom 5,000 crowns to pose as her fiancé until spring, so her uncle would release her inheritance."
 
-Return ONLY JSON: {"detail": [{"id": "e43", "event": "<5–25 words>"}]}`;
+12–40 words, past tense, names instead of pronouns, no date in the text. The entry's own title can be wrong about who did it: go by the messages. Messages marked (before) only show what led up to it. Use only what the messages say. A bare title must always be rewritten; leave out only entries that already say everything the messages do.
+
+Return ONLY JSON: {"detail": [{"id": "e43", "event": "<12–40 words>"}]}`;
     return [{ role: 'system', content: system }, { role: 'user', content: `# Timeline entries\n${list}\n\n# The messages they came from\n${messages}\n\nReturn only the JSON object.` }];
+}
+/** A bare title ("Loki's Proposition"): says that something happened, not what. */
+export const isLabel = (t) => (String(t || '').match(/[\p{L}\p{N}'’-]+/gu) || []).length <= 6;
+/**
+ * 1.12.2: titles that lost the link to their message (editing an entry's date used to cut it) get it back, so they
+ * can still be given their details. The message has to be at the entry's place and time. @returns how many
+ */
+export function relinkTimeline(st, info) {
+    let n = 0;
+    for (const e of st.timeline) {
+        if (e.k || e.hidden || e.detailed || e.hand || !Number.isFinite(e.msg) || !['tracker', 'story'].includes(e.origin) || !isLabel(e.event)) continue;
+        const x = info[e.msg], a = storyMinutes(e.when), b = storyMinutes(x?.time);
+        if (!x?.usable || a == null || b == null || Math.abs(a - b) > 60) continue;
+        e.k = x.key; n++;
+    }
+    return n;
 }
 /** Visible timeline entries still waiting for their details (and not written by hand). `keys`: only from these messages. */
 export function detailTargets(st, keys = null) {
-    return visibleTimeline(st).filter((e) => !e.detailed && e.origin !== 'manual' && e.k && (!keys || keys.has(e.k)));
+    return visibleTimeline(st).filter((e) => !e.detailed && !e.hand && e.origin !== 'manual' && e.k && (!keys || keys.has(e.k)));
 }
 /** Applies timeline details. `ids`: the entries that were asked about (all of them count as checked). */
 export function applyTimelineDetail(st, data, ids) {
@@ -802,9 +910,10 @@ export function applyTimelineDetail(st, data, ids) {
         const e = pool.get(String(x?.id || ''));
         if (!e || e.origin === 'manual') continue;
         const text = clampText(stripEcho(splitLeadingWhen(str(x.event, 400)).text), LIMITS.event);
-        if (text && text.length > e.event.length * 0.8 && text !== e.event) { e.short = e.short || e.event; e.event = text; n++; }
+        if (text && !isLabel(text) && text.length > e.event.length * 0.8 && text !== e.event) { e.short = e.short || e.event; e.event = text; n++; }
     }
-    for (const e of pool.values()) e.detailed = true;
+    // a bare title the model skipped is asked about again, a few times
+    for (const e of pool.values()) { if (isLabel(e.event) && (e.tries = (e.tries || 0) + 1) < 3) continue; e.detailed = true; delete e.tries; }
     return { detailed: n };
 }
 
@@ -840,12 +949,12 @@ export function knownBlock(st, batchText, maxRecall = 40, nowAt = null) {
     // a bundle that comes up is shown whole, so its details get updated instead of repeated
     const hot = new Set(recall.map((m) => m.bundle).filter(Boolean));
     for (const m of act) if (hot.has(m.bundle) && !recall.includes(m) && !always.includes(m)) recall.push(m);
-    const fmt = (m) => `${m.id} [${m.type}]${m.bundle ? ` {${m.bundle}}` : ''} ${(m.about || []).join(', ')}${m.keys?.length ? ` (keys: ${m.keys.join(', ')})` : ''}: ${current(m)}`;
+    const fmt = (m) => `${m.id} [${m.type}]${m.bundle ? ` {${m.bundle}}` : ''} ${(m.about || []).join(', ')}${m.keys?.length ? ` (keys: ${m.keys.join(', ')})` : ''}: ${current(m)}${m.until ? ` (until ${m.until})` : ''}`;
     if (always.length || recall.length) lines.push('## Memories', ...always.map(fmt), ...recall.filter((m) => !always.includes(m)).map(fmt));
     if (st.bundles?.length) lines.push('', '## Bundles (memories marked {b…} are details of one subject)', ...st.bundles.map((b) => `${b.id} ${b.title}`), 'A new detail of one of these subjects: add it as its own memory with "bundle": "<id>" on it. A detail that changed: update that memory by its id. Anything that isn\'t a detail of the subject itself gets no "bundle".');
     const open = st.threads.filter((t) => t.status === 'open');
     const late = (t) => nowAt != null && t.dueAt != null && nowAt > t.dueAt + 60;
-    if (open.length) lines.push('', '## Open threads (close the ones the new messages settle)', ...open.map((t) => `${t.id} ${t.title}${t.due ? ` (due ${t.due})` : ''}${late(t) ? ' [PAST DUE: if it happened, was done or was dropped, close it]' : ''}: ${current(t)}`));
+    if (open.length) lines.push('', '## Open threads (close the ones the new messages settle)', ...open.map((t) => `${t.id} ${t.plan ? '[plan] ' : ''}${t.title}${t.due ? ` (due ${t.due})` : ''}${late(t) ? ' [PAST DUE: if it happened, was done or was dropped, close it]' : ''}: ${current(t)}`));
     const vtl = st.timeline.filter((e) => !e.hidden);
     if (vtl.length) lines.push('', '## Timeline (latest 15)', ...vtl.slice(-15).map((e) => `- ${e.when ? `${e.when}: ` : ''}${e.event}`));
     const hidden = act.length - always.length - recall.filter((m) => !always.includes(m)).length;
@@ -859,7 +968,7 @@ export function readRequest({ user, char, known, batch, ownership }) {
 Return ONLY a JSON object, no commentary:
 {
   "memories": [
-    {"op": "add", "type": "<type>", "about": ["<names>"], "text": "<one sentence>", "keys": ["<words that should bring it back>"], "importance": 1, "msg": <message number>},
+    {"op": "add", "type": "<type>", "about": ["<names>"], "text": "<one sentence>", "keys": ["<words that should bring it back>"], "importance": 1, "until": "<only if it stops being true on a known date>", "msg": <message number>},
     {"op": "update", "id": "<existing id>", "text": "<the full new version>", "msg": <message number>},
     {"op": "retire", "id": "<existing id>", "msg": <message number>}
   ],
@@ -868,7 +977,7 @@ Return ONLY a JSON object, no commentary:
     {"op": "update", "id": "<existing id>", "text": "<the full new version>", "due": "<only if it changed>", "msg": <n>},
     {"op": "close", "id": "<existing id>", "resolution": "<how it ended>", "msg": <n>}
   ],
-  "timeline": [{"event": "<5–25 words, past tense, with the specifics>", "msg": <n>}],
+  "timeline": [{"event": "<12–40 words, past tense, with the specifics>", "msg": <n>}],
   "scene_breaks": [<message numbers that start a new scene>]
 }
 Leave any list empty when nothing applies. Most batches add only a few things.
@@ -885,7 +994,9 @@ Memory types:
 
 Rules:
 - Each memory is ONE sentence of at most 30 words (a relationship: up to 50). One idea per memory: split, don't pile up.
+- A memory must make sense on its own to someone who never read the scene: name who, what exactly, and why it matters (the terms, the reason, the condition), not a title or a hint ("Loki keeps his written confession in a leather case and offered it to Cass as leverage against him", not "Loki has a leather case").
 - No dates or times inside the text; the date is recorded separately.
+- Never write a countdown ("has twenty days left"): it's wrong a day later. Write what the deadline is for ("Loki must be married by the end of his parole term") and put the date in "until", worked out from the message's own date and written in full ("Saturday, December 12, 2026"). "until" is also for anything else with a known end: a visit, a ban, a loan. Leave it out otherwise.
 - No play-by-play ("then he said…, then she…"), no quotes longer than a few words, no recaps of a whole conversation.
 - Skip descriptive color: smells, decor, food, how a room looks, gestures, outfits, moods of the moment.
 - Record only what the messages actually say. No guesses, no interpretation of feelings that weren't shown.
@@ -895,14 +1006,15 @@ Rules:
 - Small named things matter: the restaurant's name, the waiter's name, the title of the book. Record them.
 - Prefer "update" over "add" when an existing memory covers the same thing. Use the ids from "What's already recorded". Never add a duplicate, and never file the same thing under two types.
 - "about" uses the name the story calls them by (usually the first name). "keys" are 1–4 short words or names likely to appear when it becomes relevant again.
-- importance: 3 = shapes the whole story, 2 = matters for a while, 1 = small detail.
+- importance: 3 = shapes the whole story, 2 = matters for a while, 1 = small detail. What somebody hasn't been told, or doesn't know, is at least 2.
+- Name the thing itself. Never "the truth", "his identity", "her secret", "the conditions": say which truth, which conditions ("Loki hasn't told Cass he was born a Frost Giant; she does know about New York"). Say whose it is, and who said it to whom.
 - Most batches add 0–4 memories. Many add none.
 - Threads are story arcs and open questions: plans, deadlines, upcoming events, mysteries, unresolved conflicts. Most batches open none.
 - Before opening a thread, look at the open ones: if one already covers the same arc (the same conflict, plan, mystery or event), update that one instead. Never open a second thread for the same thing.
 - Check every open thread against the new messages. Close it ("op": "close", with a one-line resolution) when it happened, was carried out, was called off, was answered, or stopped mattering. A scheduled event that takes place in these messages is closed, not updated.
 - Update a thread only when something about it changed. Never update one just to say nothing happened.
 - A thread's "due": when it's scheduled or due, if the story says (a dinner at 7, a holiday starting the 21st, "by Saturday"). Write it as a full date in the same format as the message times (e.g. "Saturday, December 21, 2024, 8:00 AM"), worked out from the message's own date. Leave it out when there's no date.
-- Timeline: only real turning points or firsts (first meeting, first kiss, a confession, a move, an injury, a big decision). At most one per batch, usually none. 5–25 words, past tense, saying what it actually was (the terms of a deal, what was decided, what was revealed), not just that it happened ("Loki agreed to meet Tony in the workshop on Wednesday to review the press coverage", not "Loki agreed to Tony's terms"). No date in the text. Never add one that's already on the timeline.
+- Timeline: this is the only record of WHEN things happened, so don't miss a turning point: a first (meeting, kiss, fight), a deal or an offer that starts something, a confession or secret revealed, a decision, a move or departure, an injury, a death, a gift or object that changes hands and matters. Ask: would they still speak of this day months later? Usually one to three per batch when the story moves, never more than four, none when nothing turned. One entry per moment: an offer and its terms are one entry, not two. 12–40 words, past tense, saying what it actually was (the terms of a deal, what was decided, what was revealed), not just that it happened ("Loki agreed to meet Tony in the workshop on Wednesday to review the press coverage", not "Loki agreed to Tony's terms"). No date in the text. Never add one that's already on the timeline.
 - scene_breaks: a message that clearly starts a new scene (a time skip, a move to a different place). Usually empty.
 - "msg" is the number of the message the information comes from. Only use numbers of NEW messages, never context ones.
 - Write plainly, with names instead of pronouns.`;
@@ -929,7 +1041,7 @@ const asList = (v) => (Array.isArray(v) ? v : []);
 const str = (v, max = 600) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
 const names = (v) => [...new Set(asList(typeof v === 'string' ? [v] : v).map((x) => str(x, 60)).filter(Boolean))].slice(0, 6);
 
-export const LIMITS = { relationship: 320, memory: 220, event: 200, thread: 260, resolution: 200 };
+export const LIMITS = { relationship: 320, memory: 220, event: 280, thread: 260, resolution: 200 };
 
 /** Cuts to `max` characters at a sentence end if there is one, else at a word. */
 export function clampText(text, max) {
@@ -1096,7 +1208,7 @@ export function applyReading(st, data, at) {
     const keyOf = (n) => { const k = at.byNum[Number(n)]; return k && newSet.has(k) ? k : at.byNum[at.lastNew]; };
     const numOf = (n) => (newSet.has(at.byNum[Number(n)]) ? Number(n) : at.lastNew);
     const now = Date.now();
-    const lim = Object.assign({ adds: 6, events: 2, threads: 1 }, at.limits || {});
+    const lim = Object.assign({ adds: 6, events: 4, threads: 1 }, at.limits || {});
     // running-clock time for a written time seen in message n: its local time plus that message's zone offset
     const atFor = (when, n) => {
         const w = storyMinutes(when);
@@ -1153,16 +1265,17 @@ export function applyReading(st, data, at) {
             const into = canBundle({ type }) ? st.bundles.find((b) => b.id === String(x.bundle || '')) || bundleNamed(st, text) : null;
             st.memories.push({
                 id: newId(st, 'm'), type, about, keys: names(x.keys).slice(0, 4), ...(into ? { bundle: into.id } : {}),
-                imp: [1, 2, 3].includes(Number(x.importance)) ? Number(x.importance) : 1,
+                imp: Math.max([1, 2, 3].includes(Number(x.importance)) ? Number(x.importance) : 1, UNTOLD_RE.test(text) ? 2 : 1),
                 when: pickWhen(split.when, at.timeOf(numOf(x.msg))) || str(x.when, 80),
                 at: atFor(pickWhen(split.when, at.timeOf(numOf(x.msg))), numOf(x.msg)),
                 msg: numOf(x.msg), v: [{ text, k: keyOf(x.msg) }], created: now, updated: now,
             });
+            setUntil(st.memories[st.memories.length - 1], str(x.until, 80), atFor(str(x.until, 80), numOf(x.msg)));
             r.added++;
         } else if (op === 'update') {
             const m = st.memories.find((y) => y.id === x.id);
             const text = m ? clampText(splitLeadingWhen(str(x.text, 2000)).text, m.type === 'relationship' ? LIMITS.relationship : LIMITS.memory) : '';
-            if (m && text && pushVersion(m, text, keyOf(x.msg))) { m.updated = now; m.retired = false; r.updated++; }
+            if (m && text && pushVersion(m, text, keyOf(x.msg))) { m.updated = now; m.retired = false; delete m.done; delete m.doneK; delete m.expired; r.updated++; if (x.until) setUntil(m, str(x.until, 80), atFor(str(x.until, 80), numOf(x.msg))); }
         } else if (op === 'retire') {
             const m = st.memories.find((y) => y.id === x.id);
             if (m && !m.retired && !m.pin) { m.retired = true; m.updated = now; r.retired++; }
@@ -1187,7 +1300,7 @@ export function applyReading(st, data, at) {
             if (t && text && pushVersion(t, stripEcho(text, { title: t.title }), keyOf(x.msg))) { t.updated = now; r.updated++; }
         } else if (op === 'close') {
             const t = st.threads.find((y) => y.id === x.id);
-            if (t && t.status === 'open') {
+            if (t && t.status === 'open' && !t.keep) {
                 Object.assign(t, { status: 'closed', resolution: clampText(str(x.resolution, 2000), LIMITS.resolution), closed: at.timeOf(numOf(x.msg)), closeK: keyOf(x.msg), updated: now });
                 r.closed++;
             }
@@ -1292,7 +1405,8 @@ export function addEvent(st, { event, when = '', origin = 'story', k = null, msg
     // the running-clock time: the message's, shifted by any date written in the text that differs from the message's
     if (at != null) e.at = at;
     if (!e.event) return null;
-    const dup = st.timeline.find((x) => sameEvent(x, e));
+    // 1.12.2: also against the title an entry had before its details, within the same day
+    const dup = st.timeline.find((x) => sameEvent(x, e) || (x.short && evNorm(x.short) === evNorm(e.event) && Math.abs((whenAt(x) ?? Infinity) - (whenAt(e) ?? -Infinity)) <= 1440));
     if (dup) { if (dup.hidden && origin === 'manual') { dup.hidden = false; return dup; } return null; }
     const out = { id: newId(st, 'e'), ...e, origin, k, msg, created: Date.now() };
     if (e.at == null) delete out.at;
@@ -1305,11 +1419,14 @@ export function addEvent(st, { event, when = '', origin = 'story', k = null, msg
  * What Tracker's Milestones field reported for one message. A regenerated or swiped message replaces its own
  * earlier report. @returns {{own: {event, when}[], added: number}}
  */
-export function addReported(st, reported, k, msg, off = 0, msgZone = null) {
+export function addReported(st, reported, k, msg, off = 0, msgZone = null, msgTime = '') {
     // a regenerated or swiped message replaces its own report; without a key (message not found) nothing is replaced
     if (k != null) st.timeline = st.timeline.filter((e) => !(e.origin === 'tracker' && e.k === k));
     const fresh = [];
-    for (const r of reported || []) {
+    for (const r0 of reported || []) {
+        // 1.12.2: a milestone is something that just happened, so a date far from its message's is the tracker's slip
+        const mt = storyMinutes(msgTime), rt = storyMinutes(r0.when);
+        const r = mt != null && (rt == null || Math.abs(rt - mt) > 720) ? { ...r0, when: msgTime } : r0;
         const w = storyMinutes(r.when), wz = zoneOffset(r.when);
         const at = w == null ? null : w + off + (wz != null && msgZone != null ? msgZone - wz : 0);
         const e = addEvent(st, { event: r.event, when: r.when, origin: 'tracker', k, msg, at });
@@ -1333,12 +1450,12 @@ export function holdReported(st, reported, k, msg, off = 0, msgZone = null) {
 }
 
 /** Moves held milestones whose messages have settled onto the timeline. @returns {number} how many messages */
-export function foldHeld(st, liveKeys, settling) {
+export function foldHeld(st, liveKeys, settling, timeOf = null) {
     let n = 0;
     st.held = st.held.filter((h) => {
         if (!liveKeys.has(h.k)) return false;
         if (settling.has(h.k)) return true;
-        addReported(st, h.reported, h.k, h.msg, h.off, h.zone);
+        addReported(st, h.reported, h.k, h.msg, h.off, h.zone, timeOf?.(h.k) || '');
         n++;
         return false;
     });
@@ -1449,12 +1566,18 @@ function span(from, to) {
 
 /** The part that changes slowly: threads, relationships, promises, key facts, timeline, recent scenes. */
 export function storyBlock(st, o = {}) {
-    const { scenes = 5, olderScenes = 12, timeline = 40, header = true, ownership = null, now = '', nowAt = null, zones = false, who = null } = o;
+    const { scenes = 5, olderScenes = 12, timeline = 40, header = true, ownership = null, now = '', nowAt = null, zones = false, who = null, carried = 0, summed = null, cover = null } = o;
+    // 1.19: what the characters' pages and the chapter summaries already say isn't said again
+    const said = cover ? sentencesOf(cover) : null;
+    const covered = (x) => !!said && x.ch != null && !x.pin && isCovered(x.event ?? current(x), said);
+    // 1.18: a chapter with its summary in the lorebook isn't told a second time here
+    const told = (x) => !!(summed && x.ch != null && summed.has(x.ch));
     const tag = (x) => (who ? whoTag(x, who) : '');
     const clockNow = nowAt ?? (now || null);
     const out = [];
     const act = activeMemories(st);
-    const open = st.threads.filter((t) => t.status === 'open');
+    const open = st.threads.filter((t) => t.status === 'open' && (t.keep || !covered(t)));
+    const line = (m) => `${current(m)}${untilNote(m, clockNow)}`;
     const due = (t) => {
         if (!t.due) return '';
         const r = clockNow != null ? relativeTime(whenAt(t, 'due', 'dueAt'), clockNow) : '';
@@ -1463,24 +1586,35 @@ export function storyBlock(st, o = {}) {
     };
     // soonest deadline first, then the ones without one
     const byDue = open.slice().sort((a, b) => (whenAt(a, 'due', 'dueAt') ?? Infinity) - (whenAt(b, 'due', 'dueAt') ?? Infinity));
-    if (open.length) out.push('### Open threads', ...byDue.map((t) => `- ${t.title}${due(t)}: ${current(t)}${tag(t)}`));
-    const rels = act.filter((m) => m.type === 'relationship');
+    const arcs = byDue.filter((t) => !t.plan), plans = byDue.filter((t) => t.plan);
+    if (arcs.length) out.push('### Open threads', ...arcs.map((t) => `- ${t.title}${due(t)}: ${current(t)}${tag(t)}`));
+    const past = (t) => { const w = whenAt(t, 'due', 'dueAt'); const n = typeof clockNow === 'number' ? clockNow : storyMinutes(clockNow); return w != null && n != null && n > w; };
+    if (plans.length) out.push('', '### Planned, not done yet', ...plans.map((t) => `- ${current(t)}${t.due ? ` (${past(t) ? 'was planned for' : 'planned for'} ${t.due}${rel(whenAt(t, 'due', 'dueAt'), clockNow)}${past(t) ? '; that time has passed, so it has probably happened out of sight' : ''})` : ''}${tag(t)}`));
+    const rels = act.filter((m) => m.type === 'relationship' && !covered(m));
     if (rels.length) out.push('', '### Relationships', ...rels.map((m) => `- ${(m.about || []).join(' & ')}: ${current(m)}`));
-    const promises = act.filter((m) => m.type === 'promise');
-    if (promises.length) out.push('', '### Promises not yet kept', ...promises.map((m) => `- ${current(m)}${tag(m)}`));
-    const key = act.filter((m) => m.type !== 'relationship' && m.type !== 'promise' && (m.pin || (m.type === 'fact' && m.imp >= 3)) && !bundleOf(st, m)?.pin);
+    const promises = act.filter((m) => m.type === 'promise' && !covered(m));
+    if (promises.length) out.push('', '### Promises not yet kept', ...promises.map((m) => `- ${line(m)}${tag(m)}`));
+    const key = act.filter((m) => m.type !== 'relationship' && m.type !== 'promise' && (m.pin || (m.type === 'fact' && m.imp >= 3)) && !bundleOf(st, m)?.pin && !covered(m));
     const pinnedB = (st.bundles || []).filter((b) => b.pin).map((b) => ({ b, ms: act.filter((m) => m.bundle === b.id) })).filter((x) => x.ms.length);
-    if (key.length || pinnedB.length) out.push('', '### Key facts', ...key.map((m) => `- ${current(m)}${tag(m)}`), ...pinnedB.flatMap((x) => bundleLines(x.b, x.ms, who)));
-    const vtl = st.timeline.filter((e) => !e.hidden);
+    if (key.length || pinnedB.length) out.push('', '### Key facts', ...key.map((m) => `- ${line(m)}${tag(m)}`), ...pinnedB.flatMap((x) => bundleLines(x.b, x.ms, who)));
+    const from = carriedPicks(st, carried);
+    if (from.length) {
+        const inB = (st.bundles || []).map((b) => ({ b, ms: from.filter((m) => m.bundle === b.id) })).filter((x) => x.ms.length);
+        out.push('', '### Established in earlier chapters', ...from.filter((m) => !bundleOf(st, m)).map((m) => `- ${line(m)}${tag(m)}`), ...inB.flatMap((x) => bundleLines(x.b, x.ms, who)));
+    }
+    // the end of the last chapter stays in view until this one has something of its own
+    const fresh = (xs, k) => { const own = xs.filter((x) => !told(x)); return own.length >= k ? own : xs.filter((x) => !told(x) || xs.filter(told).slice(-(k - own.length)).includes(x)); };
+    const vtl = fresh(st.timeline.filter((e) => !e.hidden && !covered(e)), cover ? 0 : 6);
     if (vtl.length) {
         const tl = vtl.slice(-timeline);
         out.push('', '### Timeline');
         if (vtl.length > tl.length) out.push(`- (${vtl.length - tl.length} earlier events not shown)`);
         out.push(...tl.map((e) => `- ${e.when ? `${e.when}${rel(whenAt(e), clockNow)}: ` : ''}${e.event}${tag(e)}`));
     }
-    if (st.scenes.length) {
-        const recent = st.scenes.slice(-scenes);
-        const older = st.scenes.slice(0, -scenes).slice(-olderScenes);
+    const scs = cover ? st.scenes.filter((x) => !told(x)) : fresh(st.scenes, 2);
+    if (scs.length) {
+        const recent = scs.slice(-scenes);
+        const older = scs.slice(0, -scenes).slice(-olderScenes);
         out.push('', '### Earlier scenes');
         // 1.10.3: an older scene is one line of substance (its gist) when it has one, not just its title
         if (older.length) out.push(...older.map((s) => `- ${s.from ? `${shortWhen(s.from)}${rel(whenAt(s, 'from', 'fromAt'), clockNow)} · ` : ''}${s.gist || s.title}${s.where ? ` (${s.where})` : ''}${tag(s)}`));
@@ -1496,11 +1630,11 @@ export function storyBlock(st, o = {}) {
 }
 
 /** The part that changes every turn: small memories the recent messages mention. */
-export function recallBlock(st, text, max = 12, now = '', who = null) {
-    const items = pickUnits(st, text, max);
+export function recallBlock(st, text, max = 12, now = '', who = null, carried = 0) {
+    const items = pickUnits(st, text, max, ALWAYS, new Set(carriedPicks(st, carried)));
     if (!items.length) return '';
     const ago = (m) => ((m.type === 'event' || m.type === 'promise') && m.when ? rel(whenAt(m), now === '' ? null : now) : '');
-    return ['[Details from earlier in the story that matter right now:]', ...items.flatMap(({ b, ms, m }) => (b ? bundleLines(b, ms, who) : [`- ${TYPE_LABEL[m.type]}${(m.about || []).length ? ` · ${m.about.join(', ')}` : ''}${ago(m)}: ${current(m)}${who ? whoTag(m, who) : ''}`]))].join('\n');
+    return ['[Details from earlier in the story that matter right now:]', ...items.flatMap(({ b, ms, m }) => (b ? bundleLines(b, ms, who) : [`- ${TYPE_LABEL[m.type]}${(m.about || []).length ? ` · ${m.about.join(', ')}` : ''}${ago(m)}: ${current(m)}${untilNote(m, now === '' ? null : now)}${who ? whoTag(m, who) : ''}`]))].join('\n');
 }
 
 /** Everything, for a "previously" recap or a quick look. */
@@ -1513,6 +1647,43 @@ export function fullText(st, archive = null) {
     return [block, ...more, ...done].join('\n').trim();
 }
 
+// ─────────────────────────────── dates that were corrected (1.13.2) ───────────────────────────────
+/**
+ * An entry's date is its message's tracker Time. When that Time is corrected later, the entry follows, unless its
+ * date was set by hand (`whenHand`) or was a different one to begin with. `st.times` remembers each message's Time
+ * as last seen; for entries from before 1.13.2 the same clock time on another date counts as a correction.
+ * @returns how many entries moved
+ */
+export function syncTimes(st, info) {
+    const by = new Map(info.map((x) => [x.key, x])), seen = st.times || {}, next = {};
+    const clockOf = (t) => (String(t || '').match(/\b\d{1,2}:\d{2}\s*(?:[AP]M)?/i) || [''])[0].toUpperCase().replace(/\s+/g, '');
+    let n = 0;
+    const follow = (o, f, af, keys) => {
+        const xs = keys.map((k) => by.get(k)).filter((x) => x?.time);
+        for (const x of xs) next[x.key] = x.time;
+        if (!o[f] || o.whenHand) return;
+        for (const x of xs) {
+            if (o[f] === x.time) return;
+            const was = seen[x.key];
+            if (was ? was !== o[f] : !clockOf(o[f]) || clockOf(o[f]) !== clockOf(x.time)) continue;
+            o[f] = x.time;
+            if (af) { if (x.abs != null) o[af] = x.abs; else delete o[af]; }
+            n++;
+            return;
+        }
+    };
+    for (const m of st.memories) follow(m, 'when', 'at', m.v.map((v) => v.k).filter(Boolean));
+    for (const t of st.threads) follow(t, 'opened', null, t.v.map((v) => v.k).filter(Boolean));
+    for (const e of st.timeline) follow(e, 'when', 'at', e.k ? [e.k] : []);
+    for (const s of st.scenes) if (s.keys?.length) { follow(s, 'from', 'fromAt', [s.keys[0]]); follow(s, 'to', 'toAt', [s.keys[s.keys.length - 1]]); }
+    if (n) {
+        st.timeline = sortTimeline(st.timeline);
+        st.scenes.sort((a, b) => (whenAt(a, 'from', 'fromAt') ?? 0) - (whenAt(b, 'from', 'fromAt') ?? 0));
+    }
+    st.times = next;
+    return n;
+}
+
 // ─────────────────────────────── who knows what (1.11) ───────────────────────────────
 // Every entry remembers who was there when it happened: the tracker's CharactersPresent for the message it came
 // from, kept on the version (`p`), the event or the scene. Being told later is found by the knowledge check and
@@ -1520,7 +1691,16 @@ export function fullText(st, archive = null) {
 // you write yourself (`whoHand`) replaces all of it. Entries with none of these are "not known" (null): untagged.
 
 const TITLES = new Set('mr mrs ms miss dr doctor prof professor sir lady lord king queen prince princess agent captain director general the'.split(' '));
-const nameParts = (n) => { const w = String(n || '').toLowerCase().match(/[\p{L}\p{N}'’-]+/gu) || []; const c = w.filter((x) => !TITLES.has(x)); return c.length ? c : w; };
+const nameParts = (n) => { const w = String(n || '').toLowerCase().match(/[\p{L}\p{N}'’-]+/gu) || []; const c = w.filter((x) => !TITLES.has(x)); return (c.length ? c : w).map((x) => aka.get(x) ?? x); };
+let aka = new Map();
+/** Other names the user's character has gone by in this chat, close to the current one ("Cass" for "Cassie"). */
+export function otherNames(info, user, had = []) {
+    const u = String(user || '').toLowerCase().trim(), out = new Set((had || []).filter((x) => x !== u));
+    if (!/^[\p{L}'’-]{3,}$/u.test(u)) return [];
+    for (const x of info) { const n = x.user ? String(x.name || '').toLowerCase().trim() : ''; if (n.length > 2 && n !== u && /^[\p{L}'’-]+$/u.test(n) && (n.startsWith(u) || u.startsWith(n))) out.add(n); }
+    return [...out];
+}
+export function setAka(user, others) { const u = String(user || '').toLowerCase().trim(); aka = new Map((others || []).map((x) => [x, u])); }
 /** "Xavier", "Professor Xavier" and "Charles Xavier" are one person; "Tony Stark" and "Howard Stark" aren't. */
 export function sameWho(a, b) {
     const A = nameParts(a), B = nameParts(b);
@@ -1550,6 +1730,118 @@ function fillPresence(info) {
     return info;
 }
 
+// ── people on a call (1.13.1) ──
+// The tracker lists who is in the room, so somebody on the phone was nobody to the who-knows-what list: the story
+// model got no word about them and let them know every scene in the chat. They're found by how they're narrated
+// ("Natasha's voice had gone flat", "said Yelena") while a call is going on, never by being talked about.
+const CALL_RE = /\b(?:phones?|cell(?:phone)?|dial(?:s|ed|led|ing)?|rang|rings? twice|ringing|voicemail|(?:silence|quiet|voice|breath|static|nothing|laugh|sigh)(?: \w+)? (?:on|down|over) the line|the line (?:rustled|hummed|crackled|settled|clicked|hissed|went|goes|was (?:quiet|silent|dead)|held|filled|stayed|fell)|other end|speakerphone|on speaker|video call|facetime|comms?|earpiece|radio)\b/i;
+const HANGUP_RE = /\b(?:hung up|hangs up|hang up|ended the call|ends the call|call ended|disconnected|the line went dead|the line clicked|put the phone away|pocketed (?:the|her|his|their) phone)\b/i;
+// 1.15.2: calls by magic mirror, scrying, hologram… Read from the narration only ("you told me on the mirror" is talk about one)
+const SIGHT_RE = /(?<!\b(?:rear-?view|wing|side|bathroom|hall|dressing|vanity|full-length) )\bmirror\b|\bscry(?:s|ing)?\b|\bhologram\b|\bastral (?:form|projection)\b|\bvideo call\b|\bfacetime\b/i;
+/** The moment such a call connects: from here on the other side hears what's said. */
+const CONNECT_RE = /\bvoice (?:came|comes|carried|drifted|rose|spilled) (?:through|from|out of)\b|\b(?:glass|mirror|surface|image) (?:rippled|cleared|fogged)\b/i;
+const SIGHT_END_RE = /\b(?:mirror|glass|surface|hologram|image|projection)(?: \p{Ll}+,? and)? (?:went|goes|turned) (?:dark|blank|black|dull|still)\b|\b(?:closed|pocketed|lowered|put away|tucked away|covered) (?:the|his|her|their) mirror\b|\bput (?:the|his|her|their) mirror away\b|\b(?:image|connection|hologram|projection) (?:faded|dissolved|vanished|broke|winked out)\b/iu;
+const BODY = 'voice|tone|gaze|eyes|face|mouth|lips|smile|expression|brow|brows|head|hand|hands|jaw|attention|laugh';
+const DOES = 'studied|studies|looked|looks|smiled|smiles|nodded|nods|tilted|tilts|leaned|leans|inclined|inclines|waited|waits|regarded|regards|watched|watches|paused|pauses|raised|raises|frowned|frowns|considered|considers|turned|turns';
+const narrationOf = (t) => String(t || '').replace(/"[^"\n]*(?:"|$)|“[^”\n]*(?:”|$)/gm, ' " ');
+const SAY = 'said|says|asked|asks|replied|answered|murmured|muttered|snapped|sighed|laughed|continued|added|called|cut in|announced|repeated|warned|told|drawled|whispered|exhaled|hummed';
+const NM = "\\p{Lu}[\\p{L}’'-]*\\p{Ll}(?:\\s\\p{Lu}[\\p{L}’'-]*\\p{Ll}){0,2}";
+const VOICE_RE = new RegExp(`(${NM})['’]s (?:\\p{Ll}+ )?(?:voice|tone)\\b|(${NM}) (?:${SAY})\\b|\\b(?:${SAY}) (${NM})`, 'gu');
+/** On a call you can see, people are also shown looking, nodding, waiting: "Frigga studied Cass through the mirror". */
+const SEEN_RE = new RegExp(`(${NM})['’]s (?:\\p{Ll}+ )?(?:${BODY})\\b|(${NM}) (?:${SAY}|${DOES})\\b|\\b(?:${SAY}) (${NM})`, 'gu');
+const NOT_NAME = new Set('he she they it we you i his her their its my your our the a an this that these those then and but when as once finally even only still somewhere behind over across after before while someone everyone nobody nothing something another both neither who what where why how if so yes no not now there here for from in on at to with of or avenger avengers god'.split(' '));
+/** 1.19.1: is this word written in lower case anywhere in the chat? Each word is looked for once per chat text. */
+let lowerIn = null, lowerSeen = new Map();
+function seenLower(w, all) {
+    if (lowerIn !== all) { lowerIn = all; lowerSeen = new Map(); }
+    if (!lowerSeen.has(w)) lowerSeen.set(w, new RegExp(`(^|[^\\p{L}])${escRe(w)}(?=$|[^\\p{L}])`, 'u').test(all));
+    return lowerSeen.get(w);
+}
+/** Who speaks in the narration of a message (what's inside quotes is only talk about people). */
+function voicesIn(text, all = text, re = VOICE_RE) {
+    const t = narrationOf(text);
+    const out = [];
+    for (const m of t.matchAll(re)) {
+        const w = (m[1] || m[2] || m[3] || '').split(/\s+/).map((x) => x.replace(/['’]s$/, ''));
+        while (w.length && NOT_NAME.has(w[0].toLowerCase())) w.shift();
+        const n = w.join(' ');
+        // "at the Compound warned", "Rain whispered": a place or a thing, not a person
+        const before = t.slice(Math.max(0, m.index - 6), m.index + m[0].indexOf(w[0] || ''));
+        if (n.length <= 2 || /\b(?:the|a|an)\s+$/i.test(before) || seenLower(w[0].toLowerCase(), all)) continue;
+        if (!hasWho(out, n)) out.push(n);
+    }
+    return out;
+}
+// 1.16: the tracker says who's there at the END of a message. Whoever acts in it and walks out before that ("Thor
+// leaned over and read the line… the door closed behind him") was there for it too.
+const ACTS = `${SAY}|${DOES}|sat|stood|took|went|put|got|gave|came|left|rose|held|set|drew|let|shook|spoke|began|caught|bent|threw|read|wrote|met|kept|made|found|felt|heard|saw|slid|\\p{Ll}{2,}ed`;
+const actsIn = (nar, n) => nameWordsOf(n).some((w) => new RegExp(`(^|[^\\p{L}])${escRe(w)}(?:\\s\\p{Lu}[\\p{L}’'-]+){0,2}(?:\\s\\p{Ll}+ly)?\\s(?:${ACTS})(?=$|[^\\p{L}])`, 'u').test(nar));
+/** Anyone the narration shows doing something, known or not: "Bucky Barnes crossed the mess hall", "Bucky's fork stopped". */
+const ACTOR_RE = new RegExp(`(${NM})['’]s \\p{Ll}+|(${NM}) (?:\\p{Ll}+ly )?(?:${ACTS})\\b|\\b(?:${SAY}) (${NM})`, 'gu');
+function addLeavers(info) {
+    const was = info.map((x) => x.here);
+    let p = -1;
+    for (let i = 0; i < info.length; i++) {
+        const x = info[i];
+        if (!x.usable) continue;
+        if (p >= 0 && x.here && was[p]) {
+            const left = was[p].filter((n) => !hasWho(x.here, n));
+            const nar = left.length ? narrationOf(x.text) : '';
+            const out = left.filter((n) => actsIn(nar, n));
+            if (out.length) x.here = unionWho(x.here, out);
+        }
+        p = i;
+    }
+    return info;
+}
+
+/** Adds the people on a call to who was there (`here`), and marks them (`far`). */
+function addCallers(info, user = '') {
+    const all = info.map((x) => x.text || '').join('\n');
+    let on = [], lastCue = -99, lastVoice = new Map(), sight = -99;
+    for (let i = 0; i < info.length; i++) {
+        const x = info[i];
+        if (!x.usable) continue;
+        if (CALL_RE.test(x.text)) lastCue = i;
+        const nar = narrationOf(x.text);
+        if (SIGHT_RE.test(nar)) lastCue = sight = i;
+        if (i - lastCue > 4) { on = []; continue; }
+        const seen = i - sight <= 4;
+        for (const n of x.here ? voicesIn(x.text, all, seen ? SEEN_RE : VOICE_RE) : []) {
+            if (hasWho(x.here, n) || sameWho(n, user)) continue;
+            // in the room a message ago: walking out while talking, not calling
+            if (!hasWho(on, n) && info[i - 1]?.usable && hasWho(info[i - 1].here, n)) continue;
+            // the message before is usually the one that made the call: they heard that one too, when it names them
+            const nick = (y) => new RegExp(`(^|[^\\p{L}])${escRe(n.slice(0, 3))}\\p{L}*`, 'u').test(y.text);
+            const p = info[i - 1];
+            if (!hasWho(on, n) && seen) for (let j = i - 1; j >= Math.max(0, i - 4); j--) {
+                // they've been there since it connected, even if nobody had named them yet ("a woman's voice came through")
+                const y = info[j], t = narrationOf(y.text);
+                if (!y.usable || !y.here || SIGHT_END_RE.test(t)) break;
+                if (!CONNECT_RE.test(t)) continue;
+                for (let k = j; k < i; k++) if (info[k].usable && info[k].here && !hasWho(info[k].here, n)) info[k].far = unionWho(info[k].far, [n]);
+                break;
+            }
+            if (!hasWho(on, n)) { on.push(n); if (p?.usable && p.here && CALL_RE.test(p.text) && nick(p) && !hasWho(p.here, n)) p.far = unionWho(p.far, [n]); }
+            lastVoice.set(n, i);
+        }
+        on = on.filter((n) => i - (lastVoice.get(n) ?? -99) <= 2 && !hasWho(x.here, n));
+        if (on.length && x.here) x.far = unionWho(x.far, on);
+        if (HANGUP_RE.test(x.text) || (seen && SIGHT_END_RE.test(nar))) { on = []; lastCue = sight = -99; }
+    }
+    // 1.14: quiet for a few messages in the middle of a call and then talking again: they were on the line throughout
+    for (let i = 0; i < info.length; i++) for (const n of info[i].far || []) {
+        for (let j = i + 1; j <= i + 5 && j < info.length; j++) {
+            if (HANGUP_RE.test(info[j - 1].text || '') || SIGHT_END_RE.test(narrationOf(info[j - 1].text))) break;
+            if (!hasWho(info[j].far, n)) continue;
+            for (let k = i + 1; k < j; k++) if (info[k].usable && info[k].here && !hasWho(info[k].here, n)) info[k].far = unionWho(info[k].far, [n]);
+            break;
+        }
+    }
+    for (const x of info) if (x.far?.length) x.here = unionWho(x.here, x.far);
+    return info;
+}
+
 /** Everyone the tracker has ever listed in this chat, most present first. */
 export function castOf(info) {
     const c = [];
@@ -1558,6 +1850,40 @@ export function castOf(info) {
         if (e) e.c++; else c.push({ n, c: 1 });
     }
     return c.sort((a, b) => b.c - a.c).map((x) => x.n);
+}
+
+/**
+ * 1.16.2: the reader often leaves out which message something came from, and it was filed under the last one it read:
+ * a trip talked over by the river became known to whoever stood near at lunch. Where that message says none of it and
+ * one shortly before clearly does, the entry moves there (with its time). Looked at once per wording. @returns how many moved
+ */
+export function findSources(st, info, back = 12) {
+    const at = new Map(info.map((x) => [x.key, x]));
+    const nm = new Set(castOf(info).flatMap((n) => [...stems(n)]));
+    const has = (x) => x.st || (x.st = stems(x.text));
+    let n = 0;
+    const look = (v, text) => {
+        const x = at.get(v.k);
+        if (v.src || !x) return null;
+        v.src = 1;
+        const w = [...stems(text)].filter((y) => !nm.has(y));
+        if (w.length < 3 || v.pf) return null;
+        const cov = (y) => w.filter((z) => has(y).has(z)).length / w.length;
+        const c = cov(x);
+        if (c > 0.25) return null;
+        let best = null;
+        for (let i = x.i - 1; i >= Math.max(0, x.i - back); i--) { const y = info[i]; if (!y.usable) continue; const d = cov(y); if (!best || d > best.d) best = { y, d }; }
+        if (!best || best.d < 0.33 || best.d < c + 0.25) return null;
+        v.k = best.y.key; n++;
+        return { from: x, to: best.y };
+    };
+    const move = (o, r, f, af) => { if (r && !o.whenHand && o[f] === r.from.time && r.to.time) { o[f] = r.to.time; if (af && o[af] != null) o[af] = r.to.abs ?? o[af]; } if (r && 'msg' in o) o.msg = r.to.i; };
+    for (const m of st.memories) m.v.forEach((v, i) => { const r = look(v, v.text); if (i === 0) move(m, r, 'when', 'at'); });
+    for (const t of st.threads) t.v.forEach((v, i) => { const r = look(v, v.text); if (i === 0) move(t, r, 'opened'); });
+    let moved = false;
+    for (const e of st.timeline) { const r = look(e, e.event); if (r) { move(e, r, 'when', 'at'); moved = true; } }
+    if (moved) st.timeline = sortTimeline(st.timeline);
+    return n;
 }
 
 /** Notes on every entry who was there for it. Cheap; run whenever the chat or the memory changes. @returns how many changed */
@@ -1598,12 +1924,35 @@ export function stampWho(st, info) {
 /** These concern the people they're about, who know it without a scene for it (`cast`: only actual characters count). */
 const OWN = new Set(['relationship', 'promise', 'fact', 'person']);
 /** Who knows an entry, or null when that isn't recorded. */
+/** One of `cast` a name in a text stands for: "Natasha Romanoff", "Cassandra Iris Cain" for Cass, "Nat". */
+function inCast(raw, cast) {
+    const full = (cast || []).find((y) => sameWho(y, raw));
+    if (full) return full;
+    const a = nameParts(raw)[0] || '';
+    const near = (cast || []).filter((y) => { const b = nameParts(y); return b.length === 1 && Math.min(a.length, b[0].length) >= 3 && (a.startsWith(b[0]) || b[0].startsWith(a)); });
+    return near.length === 1 ? near[0] : null;
+}
+const NAME_LIST = new RegExp(`^(${NM}(?:(?:,\\s+and\\s+|,\\s+|\\s+and\\s+)${NM})*)\\s+(?!(?:is|was|were|are)\\s+(?:secretly|unaware|unknowingly))(?:\\p{Ll}+ly\\s+)?\\p{Ll}+`, 'u');
+const TOLD_RE = new RegExp(`\\b(?:told|informed|asked|warned|confronted|reminded|assured|promised|thanked|persuaded|convinced|(?:revealed|confessed|explained|admitted|apologized|proposed) to)\\s+(${NM})`, 'u');
+const doerCache = new Map();
+/** 1.16: who an event's own sentence shows doing it, or being told in it: they know it, whatever the tracker said. */
+export function doersOf(text, cast) {
+    const key = `${(cast || []).join('|')}\n${text}`;
+    if (doerCache.has(key)) return doerCache.get(key);
+    const t = String(text || '').replace(/^(?:While|After|As|When|During|Following|Before|Upon|In|At|On)\b[^,]{0,120},\s+/, '');
+    const head = t.match(NAME_LIST)?.[1] || '';
+    const out = unionWho(head.split(/,\s+and\s+|,\s+|\s+and\s+/).filter(Boolean).map((n) => inCast(n, cast)), head ? [inCast(t.match(TOLD_RE)?.[1] || '', cast)] : []);
+    if (doerCache.size > 3000) doerCache.clear();
+    doerCache.set(key, out);
+    return out;
+}
 export function knowersOf(x, cast = null) {
     if (Array.isArray(x.whoHand)) return x.whoHand;
     const lists = x.v ? x.v.map((y) => y.p).filter(Boolean) : x.p ? [x.p] : [];
     if (!lists.length) return null; // who was there isn't known, so being told says nothing about the others
     const own = OWN.has(x.type) ? (x.about || []).filter((a) => !cast || hasWho(cast, a)) : [];
-    const there = unionWho(...lists, own).filter((n) => !(x.missed || []).some((y) => sameWho(y.n, n)));
+    const did = cast && (x.event != null || x.v?.length) ? doersOf(x.event ?? current(x), cast) : []; // (a scene has neither: its own list counts)
+    const there = unionWho(...lists, own, did).filter((n) => !(x.missed || []).some((y) => sameWho(y.n, n)));
     return unionWho(there, (x.told || []).map((y) => y.n));
 }
 const knows = (x, n) => hasWho(knowersOf(x), n);
@@ -1622,6 +1971,64 @@ function mergeWho(main, group) {
     else { main.p = all; main.pf = 1; }
 }
 
+/**
+ * 1.14: notes to put INTO the chat the story model reads, around the parts that somebody now in the scene wasn't
+ * there for. A list at the end of the prompt has to be matched to a scene fifty messages up; these stand right at it.
+ * @returns {{before: number, text: string}[]} `before`: the chat index the note goes in front of
+ */
+export function sceneNotes(info, user = '', people = 5) {
+    const xs = info.filter((x) => x.usable && x.here), last = xs[xs.length - 1];
+    if (!last) return [];
+    const now = last.here.filter((n) => !sameWho(n, user)).slice(0, people);
+    const join = (l) => (l.length > 2 ? `${l.slice(0, -1).join(', ')} and ${l[l.length - 1]}` : l.join(' and '));
+    const narr = (t) => String(t || '').replace(/"[^"\n]*(?:"|$)|“[^”\n]*(?:”|$)/gm, ' ');
+    const away = xs.map((x) => now.filter((n) => !hasWho(x.here, n)));
+    // one message where the tracker dropped somebody the narration still shows is a slip, not an absence
+    away.forEach((a, i) => { away[i] = a.filter((n) => away[i - 1]?.includes(n) || away[i + 1]?.includes(n) || !nameWordsOf(n).some((w) => mentions(narr(xs[i].text), w))); });
+    const out = [];
+    let was = [];
+    for (let i = 0; i < xs.length; i++) {
+        const a = away[i];
+        if (a.join('|') === was.join('|')) continue;
+        const back = was.filter((n) => !a.includes(n)), bits = [];
+        if (back.length) bits.push(`${join(back)} ${back.length > 1 ? 'are' : 'is'} here from this point, and ${back.length > 1 ? 'know' : 'knows'} nothing of what was said, done or thought in the part above, unless it's told on the page.`);
+        if (a.length) {
+            let j = i; while (j + 1 < xs.length && away[j + 1].join('|') === a.join('|')) j++;
+            const part = xs.slice(i, j + 1), who = unionWho(...part.map((x) => x.here)), far = unionWho(...part.map((x) => x.far));
+            const near = who.filter((n) => !hasWho(far, n));
+            bits.push(`The next part happens without ${join(a)}. In it: ${join(near) || 'nobody'}${far.length ? `, with ${join(far)} on a call` : ''}. ${join(a)} ${a.length > 1 ? "don't" : "doesn't"} see, hear or learn any of it.`);
+        }
+        out.push({ before: xs[i].i, text: `[${bits.join(' ')}]` });
+        was = a;
+    }
+    return out;
+}
+/** For the very end of the prompt: who in the scene missed what lately, and the check that catches a false "you said". */
+export function awayLine(info, user = '', recent = 80, known = []) {
+    const xs = info.filter((x) => x.usable && x.here), last = xs[xs.length - 1];
+    if (!last) return '';
+    const list = last.here.filter((n) => !sameWho(n, user)).slice(0, 4).map((n) => ({ n, g: absences(info, n, known).gaps.filter((g) => last.i - g.last <= recent).slice(-2) })).filter((x) => x.g.length);
+    if (!list.length) return '';
+    const names = list.map((x) => x.n);
+    return `[${list.map((x) => `${x.n} missed ${x.g.map((g) => `${span(g.from, g.to)}${g.place ? ` at ${g.place.split(',')[0]}` : ''} (${g.with.join(', ')})`).join(' and ')}.`).join(' ')} Before ${names.join(' or ')} brings something up, or says "you said" or "you told me", find the line where it was said to them. If it was only said in a part they missed, they don't know it: leave it out or let them ask.]`;
+}
+
+/** For the very end of the prompt: the people who joined in the last few messages, by name. '' when there are none. */
+export function newcomerLine(info, user = '', recent = 12, known = []) {
+    const xs = info.filter((x) => x.usable && x.here), last = xs[xs.length - 1];
+    if (!last) return '';
+    const list = last.here.filter((n) => !sameWho(n, user) && !hasWho(known, n)).map((n) => ({ n, at: xs.findIndex((x) => hasWho(x.here, n)) })).filter((x) => x.at > 0 && xs.length - x.at <= recent);
+    if (!list.length) {
+        // a call was just made and nobody has spoken on it yet
+        // (a mirror or the like stays open for a few messages before the other side is named)
+        const us = info.filter((x) => x.usable), nar = (x) => narrationOf(x.text), end = us.findLastIndex((x) => HANGUP_RE.test(x.text) || SIGHT_END_RE.test(nar(x)));
+        const cue = !last.far?.length && end < us.length - 1 && (CALL_RE.test(us[us.length - 1]?.text || '') || us.slice(Math.max(end + 1, us.length - 3)).some((x) => SIGHT_RE.test(nar(x))));
+        return cue ? "[If someone is reached by phone, mirror or the like here: they weren't there for the earlier scenes. They know only what is said to them on the call, and ask about the rest.]" : '';
+    }
+    const ns = list.map((x) => x.n), who = ns.length > 2 ? `${ns.slice(0, -1).join(', ')} and ${ns[ns.length - 1]}` : ns.join(' and ');
+    return `[${who} ${list.length > 1 ? 'were' : 'was'} not there for the earlier scenes. Before ${who} ${list.length > 1 ? 'mention' : 'mentions'} any phrase, offer, object, time or place from them, check that someone said it to ${list.length > 1 ? 'them' : 'this person'} in the latest messages. If nobody did, they ask about it instead.]`;
+}
+
 /** " [known by Loki, Cass]" for a line of the story memory ('' when not recorded). */
 export function whoTag(x, cast = null) {
     const k = knowersOf(x, Array.isArray(cast) && cast.length ? cast : null);
@@ -1632,19 +2039,25 @@ export function whoTag(x, cast = null) {
 }
 
 /** The stretches of the chat (2+ messages) that `name` wasn't there for, after first turning up. */
-export function absences(info, name) {
+export function absences(info, name, known = []) {
     const xs = info.filter((x) => x.usable && x.here);
-    const first = xs.findIndex((x) => hasWho(x.here, name));
+    const was = hasWho(known, name), at = xs.findIndex((x) => hasWho(x.here, name));
+    // somebody from an earlier chapter isn't new: the part of this one before they appear is time away, like any other
+    const first = was && at >= 0 ? 0 : at;
     if (first < 0) return { first: null, gaps: [] };
     const gaps = [];
     let g = null;
     for (const x of xs.slice(first)) {
         if (hasWho(x.here, name)) { g = null; continue; }
-        if (!g) { g = { n: 0, from: x.time, to: x.time, place: x.place, with: [] }; gaps.push(g); }
+        if (!g) { g = { n: 0, from: x.time, to: x.time, place: x.place, with: [], keys: [], last: x.i }; gaps.push(g); }
+        g.keys.push(x.key); g.last = x.i;
         g.n++; g.to = x.time || g.to; g.with = unionWho(g.with, x.here);
     }
     return { first: first === 0 ? null : xs[first], gaps: gaps.filter((y) => y.n >= 2) };
 }
+
+/** 1.15.2: people the carried-over memories show in an earlier chapter (this chat no longer has those scenes). */
+export const earlierPeople = (st) => (st?.chapterN > 1 ? unionWho(st.met || [], ...st.memories.filter((m) => m.carried).flatMap((m) => m.v.map((v) => v.p || []))) : []);
 
 /** A real name ("Charles Xavier"), not a description ("Woman in heavy coat", "MTA worker"). */
 const isName = (n) => String(n).split(/\s+/).every((w) => /^\p{Lu}/u.test(w)) && !/^(teenager|waiter|waitress|guard|student|driver|man|woman|boy|girl|server|stranger)s?$/i.test(n);
@@ -1670,15 +2083,27 @@ export function whoBlock(st, info, { user = '', text = '', items = [], gaps = 3,
         .map((x, i) => { const w = x.event ?? current(x); return { x, w, s: overlap(stems(w), q) + (items.includes(x) ? 0.4 : 0) + 0.1 * (x.imp || 1) + i * 0.001 }; })
         .sort((a, b) => b.s - a.s);
     const all = [...activeMemories(st), ...visibleTimeline(st)];
-    const lines = [];
+    const lines = [], told0 = new Map(), known = earlierPeople(st);
     for (const n of list) {
-        const { first, gaps: away } = absences(info, n);
+        const { first, gaps: away } = absences(info, n, known);
         const bits = [];
-        if (first) bits.push(`first turns up ${shortWhen(first.time) || `at message #${first.i}`}; wasn't there for anything before that.`);
+        // someone who only just joined: what's been said since then, which the recorded lists don't have yet
+        const since = first ? info.filter((x) => x.usable && hasWho(x.here, n)) : [];
+        const said = since.length && since.length <= 15 ? stems(since.map((x) => x.text).join('\n')) : null;
+        const names = new Set(cast.flatMap((c) => [...stems(c)]));
+        const heardNow = (w) => { if (!said) return false; const ws = [...stems(w)].filter((y) => !names.has(y)); return ws.length > 0 && ws.filter((y) => said.has(y)).length / ws.length >= 0.55; };
+        const call = hasWho(last.far, n);
+        if (first && call) bits.push(`on a call since ${shortWhen(first.time) || `message #${first.i}`}, and in no scene before that. Saw and heard none of it. Knows only what has been said to them on the call, not the wording, offers, times, places or details of what happened, and nothing anybody only thought.`);
+        else if (first) bits.push(`first turns up ${shortWhen(first.time) || `at message #${first.i}`}; wasn't there for anything before that.`);
         if (away.length) bits.push(`Away for: ${away.slice(-gaps).map((g) => `${span(g.from, g.to)}${g.place ? ` at ${g.place.split(',')[0]}` : ''} (${g.with.join(', ')})`).join('; ')}.`);
         const heard = all.filter((x) => (x.told || []).some((y) => sameWho(y.n, n))).slice(-told);
         if (heard.length) bits.push(`Has since learned: ${heard.map((x) => short(x.event ?? current(x))).join('; ')}.`);
-        const seen = [], dont = [], bs = new Set();
+        // 1.14: what was recorded in the parts they missed, so "away" says what of
+        const missedKeys = new Set(away.slice(-gaps).flatMap((g) => g.keys));
+        const inGap = all.filter((x) => (x.v ? x.v.some((v) => missedKeys.has(v.k)) : missedKeys.has(x.k)) && knowersOf(x, cast) && !hasWho(knowersOf(x, cast), n) && !nameWordsOf(n).some((w) => mentions(x.event ?? current(x), w)))
+            .sort((a, b) => (b.imp || 2) - (a.imp || 2)).slice(0, unknown).map((x) => x.event ?? current(x));
+        if (inGap.length) bits.push(`Said or done there, and unknown to ${n}: ${inGap.map((w) => short(w)).join('; ')}.`);
+        const seen = [...inGap], dont = [], bs = new Set();
         for (const { x, w } of pool) {
             // someone who knows none of a bundle gets one line for it, not one per detail
             const b = x.bundle ? bundleOf(st, x) : null;
@@ -1693,14 +2118,17 @@ export function whoBlock(st, info, { user = '', text = '', items = [], gaps = 3,
             }
             const k = knowersOf(x, cast);
             // what names them is part of their own life: they may well know it
-            if (!k || hasWho(k, n) || hasWho(x.part, n) || nameWordsOf(n).some((y) => mentions(w, y)) || seen.some((y) => overlap(y, w) >= 0.6)) continue;
+            if (!k || hasWho(k, n) || hasWho(x.part, n) || nameWordsOf(n).some((y) => mentions(w, y)) || seen.some((y) => overlap(y, w) >= 0.6) || heardNow(w)) continue;
             seen.push(w); dont.push(short(w));
             if (dont.length >= unknown) break;
         }
-        if (dont.length) bits.push(`Hasn't been told: ${dont.join('; ')}.`);
-        if (bits.length) lines.push(`- ${n}${hasWho(here, n) ? '' : ' (not in the scene)'}: ${bits.join(' ')}`);
+        // two people on the same call are missing the same things: said once
+        const key = dont.join('; ');
+        if (dont.length) bits.push(told0.has(key) ? `Hasn't been told the same things as ${told0.get(key)}.` : `Hasn't been told: ${key}.`);
+        if (dont.length && !told0.has(key)) told0.set(key, n);
+        if (bits.length) lines.push(`- ${n}${hasWho(last.far, n) ? ' (on a call, not in the scene)' : hasWho(here, n) ? '' : ' (not in the scene)'}: ${bits.join(' ')}`);
     }
-    const head = '[Who knows what. The chat above includes scenes these people were not in. Each of them knows only what they saw, heard or were told, plus their own life, work and friendships from before the story. "Hasn\'t been told" means the story never shows it; this list can run behind: if the chat shows someone finding something out, they know it from then on. Anyone who walks in new knows none of it.]';
+    const head = '[Who knows what. The chat above includes scenes these people were not in. Each of them knows only what they saw, heard or were told, plus their own life, work and friendships from before the story. "Hasn\'t been told" means the story never shows it; this list can run behind: if the chat shows someone finding something out, they know it from then on. Anyone who walks in new, or is reached by phone or message, knows none of it until it is said to them.]';
     return [head, ...lines].join('\n');
 }
 const lowerThe = (t) => String(t).replace(/^(The|A|An)\s/, (x) => x.toLowerCase());
@@ -1723,7 +2151,7 @@ export function whoCandidates(st, info, b, { max = 30, events = 12 } = {}) {
         if (!k) return false;
         return people.some((n) => !hasWho(k, n)) || (x.v ? x.v.some((y) => fresh.has(y.k)) : fresh.has(x.k));
     };
-    const mems = activeMemories(st).filter((m) => m.type !== 'relationship' && m.type !== 'place' && useful(m));
+    const mems = [...activeMemories(st).filter((m) => m.type !== 'relationship' && m.type !== 'place'), ...st.threads.filter((t) => t.status === 'open' && t.plan)].filter(useful);
     const q = stems(text);
     const picked = mems.map((m) => ({ m, s: overlap(stems(current(m)), q) + (m.imp || 1) * 0.05 })).sort((a, c) => c.s - a.s).slice(0, max).map((x) => x.m);
     const tls = visibleTimeline(st).filter(useful);
@@ -1738,7 +2166,7 @@ export function whoRequest({ user, char, items, batch, cast = [] }) {
 
 Find two things, and nothing else:
 - "learned": someone who is NOT in a fact's "known by" list finds that fact out in these messages: another person says it to them or in front of them, they read it, overhear it, or see it happen. The messages must show it. Give the message number and copy the few words (4 to 15) that tell them, exactly as written.
-- "missed": someone who IS in a fact's "known by" list was in the scene for it but could not have noticed: asleep, unconscious, out of earshot, or it was only another person's private thought, or a thing done secretly. Only for facts that come from these messages. Copy the few words that show it.
+- "missed": someone who IS in a fact's "known by" list was in the scene for it but could not have noticed: asleep, unconscious, out of earshot, in another room (two people step out to talk: those who stay behind don't hear it), or it was only another person's private thought, or a thing done secretly. Only for facts that come from these messages. Copy the few words that show it.
 
 Rules:
 - Narration is for the reader. A character doesn't learn something because the narrator mentions it.
@@ -1759,7 +2187,7 @@ export function applyWho(st, data, { info, b, ids }) {
     if (!data || typeof data !== 'object' || (!Array.isArray(data.learned) && !Array.isArray(data.missed))) return null;
     const r = { learned: 0, missed: 0, refused: 0 };
     const cast = castOf(info), allowed = new Set(ids);
-    const find = (id) => (allowed.has(id) ? st.memories.find((m) => m.id === id) || st.timeline.find((e) => e.id === id) : null);
+    const find = (id) => (allowed.has(id) ? st.memories.find((m) => m.id === id) || st.timeline.find((e) => e.id === id) || st.threads.find((t) => t.id === id) : null);
     const flat = (t) => (String(t || '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || []).join(' ');
     const proof = (c) => {
         const x = info[Number(c?.msg)];
@@ -1772,7 +2200,9 @@ export function applyWho(st, data, { info, b, ids }) {
             const x = find(String(c?.id || '')), msg = x && !Array.isArray(x.whoHand) ? proof(c) : null;
             if (!msg) { r.refused++; continue; }
             for (const raw of names(c.who)) {
-                const n = cast.find((y) => sameWho(y, raw));
+                // "Nat" for Natasha, when only one person's name starts that way
+                const nick = nameParts(raw).length === 1 && raw.trim().length >= 3 ? cast.filter((y) => nameParts(y)[0].startsWith(nameParts(raw)[0])) : [];
+                const n = cast.find((y) => sameWho(y, raw)) || (nick.length === 1 ? nick[0] : null);
                 if (!n || !(hasWho(msg.here, n) || mentions(msg.text, n) || mentions(msg.text, raw))) { r.refused++; continue; }
                 fn(x, n, msg, c);
             }
@@ -1905,7 +2335,7 @@ export function scenesToWriteFinished(scenes, st) {
 export const TIDY_AT = { event: 30, fact: 60, person: 40, group: 25, place: 35, object: 35, promise: 15, timeline: 40, threads: 8 };
 export const TIDY_AGAIN = { timeline: 8, threads: 3, other: 10 };
 export const visibleTimeline = (st) => st.timeline.filter((e) => !e.hidden);
-const openThreads = (st) => st.threads.filter((t) => t.status === 'open');
+const openThreads = (st) => st.threads.filter((t) => t.status === 'open' && !t.plan); // 1.16: a plan isn't an arc to be merged or tidied
 const tidyable = (st, type) => activeMemories(st).filter((m) => m.type === type && !m.pin && !m.bundle); // a bundle's details are kept as they are
 const tlTidyable = (st) => visibleTimeline(st).filter((e) => e.origin !== 'manual' && e.origin !== 'import');
 
@@ -1948,13 +2378,13 @@ export function tidyRequest(st, kind, target, { user, char, ownership }) {
         const system = `You tidy the open story threads of a long roleplay between ${user} (played by the user) and ${char} (played by the AI). A thread is an arc or open question still in play: a plan, a deadline, an upcoming event, a mystery, an unresolved conflict.
 
 - Merge threads about the same arc (the same conflict, plan, mystery or event, however they're worded) into one: give it a short title and one up-to-date sentence or two of what's pending.
-- Close threads the story has settled (it happened, was done, was called off, was answered) or that stopped mattering, with a one-line resolution. Use the recent events and scenes below to judge.
-- Keep the rest as they are (list them in "keep" alone). Aim for at most ${target} open threads.
+- Never close a thread or say it's settled: another check does that, with proof. Use the recent events and scenes below only to word a merged thread correctly.
+- Keep the rest as they are (list them in "keep" alone). Two threads that only share a person or a place are two threads.
 - Keep a due date only if one of the merged threads has it; copy it exactly.
 
 Return ONLY JSON:
-{"keep": [{"ids": ["t3", "t9"], "title": "<short name>", "text": "<what's pending>", "due": "<copied, or empty>"}], "close": [{"id": "t4", "resolution": "<how it ended>"}]}
-Every id must appear exactly once, in "keep" (alone or merged) or in "close".`;
+{"keep": [{"ids": ["t3", "t9"], "title": "<short name>", "text": "<what's pending>", "due": "<copied, or empty>"}]}
+Every id must appear exactly once in "keep", alone or merged.`;
         return [{ role: 'system', content: system }, { role: 'user', content: `# Open threads\n${list}\n\n# Recent events\n${recent || '(none)'}\n\n# Recent scenes\n${scenes || '(none)'}\n\nReturn only the JSON object.` }];
     }
     if (kind === 'timeline') {
@@ -1964,9 +2394,9 @@ Every id must appear exactly once, in "keep" (alone or merged) or in "close".`;
 
 - Merge entries about the same moment or the same development into one, even when they're worded differently ("Legal challenge to the courtship" and "First legal objection lodged" are one event), keeping the most accurate time from among them.
 - Drop only small moments (messages sent, errands, meals, conversations that changed nothing). Keep every first and every turning point. Keep about ${target} events.
-- Each kept event: 5–25 words, past tense, saying what it actually was (the terms of a deal, what was decided, what was revealed), not just that it happened, no date in the text. Keep the specifics of every entry you merge.
+- Each kept event: 12–40 words, past tense, saying what it actually was (the terms of a deal, what was decided, what was revealed), not just that it happened, no date in the text. Keep the specifics of every entry you merge.
 ${fixed ? `- These are on the timeline already and stay; don't repeat them:\n${fixed}\n` : ''}
-Return ONLY JSON: {"keep": [{"ids": ["e3", "e7"], "event": "<5–25 words>", "when": "<one of the given times, copied exactly>"}]}
+Return ONLY JSON: {"keep": [{"ids": ["e3", "e7"], "event": "<12–40 words>", "when": "<one of the given times, copied exactly>"}]}
 Anything you don't keep is hidden.`;
         return [{ role: 'system', content: system }, { role: 'user', content: `# Timeline\n${list}\n\nReturn only the JSON object.` }];
     }
@@ -2005,7 +2435,9 @@ export function applyTidy(st, kind, data) {
             const ids = asList(g?.ids).filter((id) => pool.has(id) && !used.has(id));
             if (!ids.length) continue;
             ids.forEach((id) => used.add(id));
+            if (ids.length === 1) { r.kept++; continue; } // nothing to merge: its wording stays
             const group = ids.map((id) => pool.get(id));
+            if (group.some((t) => t.keep)) { r.kept++; continue; } // one the user opened again isn't merged away
             const main = group[0];
             const title = str(g.title, 120), text = clampText(str(g.text, 2000), LIMITS.thread);
             if (title) main.title = title;
@@ -2019,13 +2451,7 @@ export function applyTidy(st, kind, data) {
             for (const t of group.slice(1)) { Object.assign(t, { status: 'closed', merged: main.id, resolution: `Merged into "${main.title}".`, closeK: null, updated: now }); r.merged++; }
             r.kept++;
         }
-        for (const x of asList(data.close)) {
-            const t = pool.get(x?.id);
-            if (!t || used.has(t.id)) continue;
-            used.add(t.id);
-            Object.assign(t, { status: 'closed', tidied: true, resolution: clampText(str(x.resolution, 2000), LIMITS.resolution) || 'Settled.', closeK: null, updated: now });
-            r.dropped++;
-        }
+        // 1.16.1: a tidy closed "Asgard Travel" on a wrong guess; closing needs proof, which only the loose-ends check asks for
         return used.size ? r : null;
     }
     if (kind === 'timeline') {
@@ -2037,7 +2463,8 @@ export function applyTidy(st, kind, data) {
             ids.forEach((id) => used.add(id));
             const main = pool.get(ids[0]);
             const whens = ids.map((id) => pool.get(id).when);
-            main.event = clampText(splitLeadingWhen(str(g.event, 400)).text || main.event, LIMITS.event);
+            // an entry kept alone keeps its wording: rewriting what was fine only brought in slips ("of her her own free will")
+            if (ids.length > 1 || main.event.length > LIMITS.event) main.event = clampText(splitLeadingWhen(str(g.event, 400)).text || main.event, LIMITS.event);
             if (g.when && whens.includes(String(g.when))) main.when = String(g.when);
             mergeWho(main, ids.map((id) => pool.get(id)));
             for (const id of ids.slice(1)) { Object.assign(pool.get(id), { hidden: true, tidied: 'merged' }); r.merged++; }
@@ -2051,9 +2478,16 @@ export function applyTidy(st, kind, data) {
     const pool = new Map(tidyable(st, kind).map((m) => [m.id, m]));
     const used = new Set();
     for (const g of data.keep) {
-        const ids = asList(g?.ids).filter((id) => pool.has(id) && !used.has(id));
+        let ids = asList(g?.ids).filter((id) => pool.has(id) && !used.has(id));
         if (!ids.length) continue;
         ids.forEach((id) => used.add(id));
+        // 1.16.1: a memory whose content isn't in the merged sentence isn't part of it: it stays as it was
+        if (ids.length > 1) {
+            const into = stems(str(g.text, 2000));
+            const own = (m) => { const nm = new Set((m.about || []).flatMap((a) => [...stems(a)])); return [...stems(current(m))].filter((w) => !nm.has(w)); };
+            ids = ids.filter((id) => { const w = own(pool.get(id)); return !w.length || w.filter((x) => into.has(x)).length / w.length >= 0.3; });
+            if (ids.length < 2) { r.kept++; continue; }
+        } else if (current(pool.get(ids[0])).length <= (pool.get(ids[0]).type === 'relationship' ? LIMITS.relationship : LIMITS.memory)) { r.kept++; continue; }
         const group = ids.map((id) => pool.get(id));
         const main = group.reduce((a, b) => ((b.imp || 1) > (a.imp || 1) ? b : a), group[0]);
         const type = TYPES.includes(String(g.type).toLowerCase()) ? String(g.type).toLowerCase() : main.type;
@@ -2067,6 +2501,8 @@ export function applyTidy(st, kind, data) {
         const clean = stripEcho(text, { about: main.about });
         if (clean && clean !== current(main)) main.v.push({ text: clean, k: newestK });
         while (main.v.length > MAX_VERSIONS) dropOldest(main);
+        const dated = group.filter((m) => m.until).sort((a, b) => (a.untilAt ?? 0) - (b.untilAt ?? 0))[0];
+        if (dated && !main.until) { main.until = dated.until; main.untilAt = dated.untilAt; }
         mergeWho(main, group);
         main.updated = now;
         for (const m of group) if (m !== main) { m.retired = true; m.tidied = 'merged'; m.mergedInto = main.id; m.updated = now; r.merged++; }
@@ -2095,7 +2531,7 @@ export function storyIdOf(st) {
     if (!st.storyId) st.storyId = `s${fnv(String(st.startedAt ?? st.chatId ?? 'chronicle'))}`;
     return st.storyId;
 }
-export const emptyArchive = (storyId = null) => ({ v: 1, storyId, memories: [], threads: [], scenes: [] });
+export const emptyArchive = (storyId = null) => ({ v: 1, storyId, memories: [], threads: [], scenes: [], shelf: [] });
 
 /** What can leave the chat file now. `skip`: ids not to move (the memory open in the editor). */
 export function archiveCandidates(st, { skip = new Set(), keep = ARCHIVE_KEEP } = {}) {
@@ -2109,7 +2545,7 @@ export function archiveCandidates(st, { skip = new Set(), keep = ARCHIVE_KEEP } 
 /** Adds entries to an archive (newer edits win). @returns a new archive */
 export function mergeArchive(cur, add, storyId = null) {
     const out = emptyArchive(storyId ?? cur?.storyId ?? null);
-    for (const kind of ['memories', 'threads', 'scenes']) {
+    for (const kind of ['memories', 'threads', 'scenes', 'shelf']) {
         const map = new Map();
         for (const x of asList(cur?.[kind])) map.set(uidOf(x), x);
         for (const x of asList(add?.[kind])) {
@@ -2152,3 +2588,791 @@ export function unarchive(st, archive, kind, uid) {
     else st[kind].push(copy);
     return copy;
 }
+
+
+// ───────────────────────────── 1.16: end dates, finished things, plans ─────────────────────────────
+
+const NUM = 'one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty'.split(' ');
+const TENS = { twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90 };
+function numberOf(w) {
+    const t = String(w || '').toLowerCase();
+    if (/^\d+$/.test(t)) return Number(t);
+    if (NUM.includes(t)) return NUM.indexOf(t) + 1;
+    if (t === 'a' || t === 'an') return 1;
+    const [a, b] = t.split(/[-\s]/);
+    return TENS[a] ? TENS[a] + (b && NUM.indexOf(b) >= 0 && NUM.indexOf(b) < 9 ? NUM.indexOf(b) + 1 : 0) : null;
+}
+const NW = `\\d{1,3}|(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[- ](?:one|two|three|four|five|six|seven|eight|nine))?|${NUM.slice(0, 19).join('|')}|an?`;
+const LEFT_RE = new RegExp(`\\b(${NW})\\s+(?:more\\s+)?(hour|day|week|month)s?\\s+(?:left|remaining|remain|to go|from now)\\b|\\b(?:have|has|had|got)\\s+(${NW})\\s+(?:more\\s+)?(hour|day|week|month)s?\\s+(?:left\\s+)?to\\b|\\b(?:in|within) the next\\s+(${NW})\\s+(hour|day|week|month)s?\\b`, 'i');
+const UNIT = { hour: 60, day: 1440, week: 10080, month: 43830 };
+/** "twenty days remaining", said at `at`: the story minute that runs out, or null. */
+export function countdownOf(text, at) {
+    const m = String(text || '').match(LEFT_RE);
+    if (!m || at == null) return null;
+    const n = numberOf(m[1] || m[3] || m[5]), u = UNIT[(m[2] || m[4] || m[6]).toLowerCase()];
+    return n == null || !u ? null : at + n * u;
+}
+/** Story minutes as a date in the tracker's wording. */
+export function dateText(min, withTime = false) {
+    const d = new Date(min * 60000), DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+    const M = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+    const h = d.getUTCHours();
+    return `${DAYS[d.getUTCDay()]}, ${M[d.getUTCMonth()]} ${d.getUTCDate()}, ${d.getUTCFullYear()}${withTime ? `, ${h % 12 || 12}:${String(d.getUTCMinutes()).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}` : ''}`;
+}
+/** A date without a clock time runs to the end of that day. */
+const endOf = (when) => { const w = storyMinutes(when); return w == null ? null : /\d:\d\d/.test(when) ? w : w + 1439; };
+export function setUntil(m, when, at = null) {
+    const w = endOf(when);
+    if (w == null) return false;
+    m.until = when;
+    const plain = storyMinutes(when);
+    m.untilAt = at != null ? at + (w - plain) : w;
+    return true;
+}
+const untilNote = (m, clock) => {
+    if (!m.until) return '';
+    const n = typeof clock === 'number' ? clock : storyMinutes(clock);
+    return ` (${n != null && m.untilAt != null && n > m.untilAt ? 'ended' : 'until'} ${shortWhen(m.until)}${rel(m.untilAt, clock)})`;
+};
+/** A countdown in a memory's own text ("twenty days remaining") gets the date it runs out. Once per wording. @returns how many */
+export function dateCountdowns(st) {
+    let n = 0;
+    for (const m of st.memories) {
+        const cur = m.v[m.v.length - 1];
+        if (m.retired || !cur || cur.cd) continue;
+        const end = !m.until && m.v.length === 1 ? countdownOf(cur.text, whenAt(m)) : null;
+        if (end == null) continue;
+        cur.cd = 1;
+        if (setUntil(m, dateText(storyMinutes(m.when) != null ? countdownOf(cur.text, storyMinutes(m.when)) : end))) n++;
+    }
+    return n;
+}
+/** What ended two story days ago leaves the prompt (pinned and story-shaping ones stay); set back before its date, it returns. */
+export function expireFacts(st, nowAt, hours = 48) {
+    if (nowAt == null) return 0;
+    let n = 0;
+    for (const m of st.memories) {
+        if (m.untilAt == null) continue;
+        if (!m.retired && !m.pin && (m.imp || 1) < 3 && nowAt - m.untilAt >= hours * 60) { m.retired = true; m.expired = true; m.updated = Date.now(); n++; }
+        else if (m.retired && m.expired && nowAt < m.untilAt) { m.retired = false; delete m.expired; n++; }
+    }
+    return n;
+}
+
+const PENDING_RE = /\b(?:intends?|plans?|promised|agreed to|needs? to|must|has to|have to|requires?|remaining|pending|currently|awaiting|waiting|will|until|deadline|within)\b/i;
+/** Everything that can be finished or go out of date: open threads and plans, promises, dated facts, and facts about something still to come. */
+export function looseEnds(st, max = 14) {
+    const facts = activeMemories(st).filter((m) => m.type !== 'relationship' && !m.pin && (m.type === 'promise' || m.until || (m.type === 'fact' && PENDING_RE.test(current(m)))));
+    const rank = (m) => (m.type === 'promise' ? 4 : 0) + (m.until ? 4 : 0) + (m.imp || 1);
+    const mems = facts.map((m, i) => ({ m, i })).sort((a, b) => rank(b.m) - rank(a.m) || b.i - a.i).slice(0, max).map((x) => x.m);
+    return { threads: st.threads.filter((t) => t.status === 'open'), mems };
+}
+/** Sentences anywhere in the chat that count down to something, newest first, with the date they work out to. */
+export function timeLines(info, max = 6) {
+    const out = [];
+    for (let i = info.length - 1; i >= 0 && out.length < max; i--) {
+        const x = info[i];
+        if (!x.usable || !LEFT_RE.test(x.text)) continue;
+        const s = (x.text.match(/[^.!?\n]+[.!?]?/g) || []).find((y) => LEFT_RE.test(y));
+        if (!s) continue;
+        const end = countdownOf(s, storyMinutes(x.time));
+        out.push({ i: x.i, text: `#${x.i}${x.time ? ` · ${x.time}` : ''} · ${clampText(s.replace(/\s+/g, ' ').trim(), 220)}${end != null ? ` (counts to ${dateText(end)})` : ''}` });
+    }
+    return out;
+}
+export function looseEndsRequest(st, { user, char, batch, now = '', lines = [], events = 20 } = {}) {
+    const { threads, mems } = looseEnds(st);
+    const ev = visibleTimeline(st).slice(-events);
+    const list = [...threads.map((t) => `${t.id} | ${t.plan ? 'plan' : 'thread'} | ${t.opened || ''} | ${t.title}: ${current(t)}${t.due ? ` | due ${t.due}` : ''}`),
+        ...mems.map((m) => `${m.id} | ${m.type} | ${m.when || ''} | ${current(m)}${m.until ? ` | until ${m.until}` : ''}`)];
+    const pairs = [];
+    for (let i = 0; i < threads.length; i++) for (let j = i + 1; j < threads.length; j++) {
+        if (overlap(words(`${threads[i].title} ${current(threads[i])}`), words(`${threads[j].title} ${current(threads[j])}`)) >= 0.25) pairs.push(`${threads[i].id} and ${threads[j].id}`);
+    }
+    const closed = st.threads.filter((t) => t.status === 'closed' && !t.merged).slice(-6).map((t) => `- ${t.title}: ${t.resolution || 'settled'}`);
+    const system = `You keep the list of loose ends for a long roleplay between ${user} (played by the user) and ${char} (played by the AI): open threads, plans, promises, and facts that can go out of date. Your only job is to keep that list true at the story's current time. You never write story text.
+
+For each item, decide one action:
+- "keep": still open or still true exactly as written. This is the usual answer; you may leave those out.
+- "done": it's finished: it happened, was carried out, was kept or broken, was answered or called off, or it stopped being true. Say how in one line ("how").
+- "update": still open, but its text is out of date: part of it has been done, a term or a date changed. Give the full new "text" (one or two sentences; leave out what's already done), and "date" when the due or end date changed.
+- "merge" (threads and plans only): the same arc as another one. Give "into", the id to keep, and give that one an "update" that covers both.
+
+"done" and "update" need proof: "msg" (a message number shown below) or "event" (the id of an event below) that shows it. Without proof they're ignored. Compare every item with the events, not only with the messages: something listed as still to do may have happened long ago.
+
+Careful:
+- A promise about something that may come later ("if it ends, he will…") isn't done until it comes up.
+- Something scheduled for later than the current time isn't done because it was agreed on.
+- Two items that give different dates or numbers for the same thing: find which is right from the messages and lines below, and update the wrong one.
+${pairs.length ? `\nThese pairs may be the same arc: ${pairs.join('; ')}.` : ''}
+The story's current time: ${now || 'unknown'}.
+
+Return ONLY JSON: {"items": [{"id": "t3", "action": "done", "event": "e71", "how": "<one line>"}, {"id": "m12", "action": "update", "text": "<new text>", "date": "<full date, only if it changed>", "msg": 73}, {"id": "t4", "action": "merge", "into": "t7"}]}`;
+    const userMsg = `# The list\n${list.join('\n') || '(empty)'}\n\n# Recent events\n${ev.map((e) => `${e.id} | ${e.when || ''} | ${e.event}`).join('\n') || '(none)'}${closed.length ? `\n\n# Already finished (don't list these again)\n${closed.join('\n')}` : ''}${lines.length ? `\n\n# Lines from the story that count time\n${lines.map((x) => x.text).join('\n')}` : ''}\n\n# The latest messages\n${batch || '(none)'}\n\nReturn only the JSON object.`;
+    return [{ role: 'system', content: system }, { role: 'user', content: userMsg }];
+}
+const AHEAD_RE = /\b(?:tonight|tomorrow|sundown|sunset|dusk|dawn|midnight|noon|this (?:afternoon|evening|weekend)|next (?:week|month|weekend|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|in (?:an?|one|two|three|four|five|six|seven|\d+) (?:hours?|days?|weeks?|months?)|(?:on|by|until) (?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b/i;
+const WILL_RE = /(?:\bwill\b|\bshall\b|['’]ll\b|\bgoing to\b|\bintends? to\b|\bplans? to\b|\bpromised? to\b)/i;
+/** What people said is ahead, from the last messages: spoken sentences with a time in them first, then ones with a "will". */
+export function planLines(info, { back = 45, max = 16 } = {}) {
+    const xs = info.filter((x) => x.usable).slice(-back), out = [];
+    for (const x of xs) for (const q of x.text.match(/"[^"\n]+"?|“[^”\n]+”?/g) || []) for (const s of q.replace(/\.{2,}|…/g, ' ').match(/[^.!?]+[.!?]?/g) || []) {
+        const t = AHEAD_RE.test(s), w = WILL_RE.test(s);
+        if ((t || w) && s.length > 18) out.push({ i: x.i, s: (t ? 2 : 0) + (w ? 1 : 0), text: `#${x.i}${x.time ? ` · ${x.time}` : ''} · ${clampText(s.replace(/["“”]/g, '').replace(/\s+/g, ' ').trim(), 200)}` });
+    }
+    return out.map((x, n) => ({ ...x, n })).sort((a, b) => b.s - a.s || b.n - a.n).slice(0, max).sort((a, b) => a.n - b.n);
+}
+/** 1.16.1: asked by itself; as the last part of the loose-ends request it came back empty. */
+export function plansRequest(st, { user, char, batch, now = '', lines = [], events = 12 } = {}) {
+    const ev = visibleTimeline(st).slice(-events);
+    const open = st.threads.filter((t) => t.status === 'open').map((t) => `- ${t.title}: ${current(t)}${t.due ? ` (${t.due})` : ''}`);
+    const closed = st.threads.filter((t) => t.status === 'closed' && !t.merged).slice(-6).map((t) => `- ${t.title}: ${t.resolution || 'settled'}`);
+    const system = `You list what is planned next in a long roleplay between ${user} (played by the user) and ${char} (played by the AI). Your only job: find things that are definitely going to happen after the story's current time, so a writer doesn't forget them.
+
+A plan is something a named person said they will do, or an event that is arranged: a departure, a visit, a meeting, telling somebody something, a party, a delivery. Look through all three parts below: the events, the lines and the messages.
+
+- One sentence each: who will do what, and why it matters if it does ("Thor leaves for Asgard at sundown to tell Odin about the marriage").
+- "when": a full date and time like "Friday, December 4, 2026, 5:00 PM", worked out from the date it was said: "tonight" is about 8:00 PM that day, "sundown" about 4:30 PM in winter and 8:00 PM in summer, "in two weeks" is fourteen days later. Leave it empty when nothing says when.
+- "msg" (a message number) or "event" (an event id) where it was said. Without one it's ignored.
+- Leave out wishes, offers, jokes, "someday", what's under "Already listed", and anything that has already happened by the current time or in the later messages.
+- If a later line changes who does it or when, give only the latest version.
+- At most four, the ones that matter most. An empty list is right when nothing is planned.
+
+The story's current time: ${now || 'unknown'}.
+
+Return ONLY JSON: {"plans": [{"what": "<one sentence>", "who": ["<name>"], "when": "<full date and time, or empty>", "msg": 63}]}`;
+    return [{ role: 'system', content: system }, { role: 'user', content: `# Already listed\n${[...open, ...closed].join('\n') || '(nothing)'}\n\n# Recent events\n${ev.map((e) => `${e.id} | ${e.when || ''} | ${e.event}`).join('\n') || '(none)'}\n\n# Lines about what's ahead\n${lines.map((x) => x.text).join('\n') || '(none)'}\n\n# The latest messages\n${batch || '(none)'}\n\nReturn only the JSON object.` }];
+}
+/**
+ * @param o.shown Set of message numbers the model saw; o.nowAt the story's current minute
+ * @returns {{closed:number, merged:number, updated:number, done:number, plans:number, refused:number}|null}
+ */
+export function applyLooseEnds(st, data, { info, shown, nowAt = null }) {
+    if (!data || typeof data !== 'object' || (!Array.isArray(data.items) && !Array.isArray(data.plans))) return null;
+    const r = { closed: 0, merged: 0, updated: 0, done: 0, plans: 0, refused: 0 };
+    const now = Date.now();
+    const proof = (x) => {
+        const n = x?.msg === null || x?.msg === '' || x?.msg === undefined ? NaN : Number(String(x.msg).replace(/^#/, ''));
+        const m = Number.isInteger(n) && shown.has(n) ? info[n] : null;
+        if (m?.usable) return { k: m.key, when: m.time || '', at: m.abs ?? storyMinutes(m.time), p: m.here, msg: m.i, off: m.off || 0 };
+        const e = x?.event ? visibleTimeline(st).find((y) => y.id === String(x.event)) : null;
+        return e ? { k: e.k, when: e.when || '', at: whenAt(e), p: knowersOf(e, castOf(info)), msg: e.msg, off: e.at != null && storyMinutes(e.when) != null ? e.at - storyMinutes(e.when) : 0 } : null;
+    };
+    const open = new Map(st.threads.filter((t) => t.status === 'open').map((t) => [t.id, t]));
+    const mems = new Map(looseEnds(st, 999).mems.map((m) => [m.id, m]));
+    const dateFor = (d, p) => { const w = storyMinutes(d); return w == null ? null : w + (p?.off || 0); };
+    const act = (x) => String(x?.action || '').toLowerCase();
+    const items = asList(data.items);
+    for (const x of items) {
+        if (act(x) !== 'update') continue;
+        const t = open.get(x.id), m = mems.get(x.id), it = t || m, p = proof(x);
+        // a thread kept by a merge gets its joint text without a message of its own
+        if (!it || (!p && !(t && items.some((y) => act(y) === 'merge' && y.into === x.id)))) { r.refused++; continue; }
+        const text = stripEcho(clampText(splitLeadingWhen(str(x.text, 2000)).text, t ? LIMITS.thread : LIMITS.memory), { title: it.title, about: it.about });
+        const d = str(x.date, 80), at = dateFor(d, p);
+        let hit = false;
+        if (at != null) {
+            if (t && d !== t.due) { t.due = d; t.dueAt = at; hit = true; }
+            else if (m && d !== m.until) hit = setUntil(m, d, at);
+        }
+        if (text) { const was = it.v.length, before = current(it); if (pushVersion(it, text, p?.k ?? null)) { hit = true; if (p?.p && p.k == null) it.v[it.v.length - 1].p = p.p.slice(); } if (m && before !== current(it) && at == null && countdownOf(before, 0) != null && was) { delete m.until; delete m.untilAt; } }
+        if (hit) { it.updated = now; r.updated++; }
+    }
+    for (const x of items) {
+        const t = open.get(x?.id), m = mems.get(x?.id);
+        if (act(x) === 'merge') {
+            const into = open.get(x.into);
+            if (!t || t.keep || t.status !== 'open' || !into || into === t || into.status !== 'open') continue;
+            mergeWho(into, [into, t]);
+            if (!into.due && t.due) Object.assign(into, { due: t.due, dueAt: t.dueAt });
+            if (into.plan && !t.plan) delete into.plan;
+            Object.assign(t, { status: 'closed', merged: into.id, resolution: `Merged into "${into.title}".`, closed: '', closeK: null, updated: now });
+            r.merged++;
+        } else if (act(x) === 'done') {
+            const it = t || m, p = it ? proof(x) : null, how = clampText(str(x.how ?? x.resolution, 2000), LIMITS.resolution);
+            // nothing can finish before it began
+            const began = it ? (t ? storyMinutes(t.opened) : whenAt(m)) : null;
+            if (!it || !p || !how || (p.at != null && began != null && p.at < began - 1)) { r.refused++; continue; }
+            if (t) { if (t.status !== 'open' || t.keep) continue; Object.assign(t, { status: 'closed', resolution: how, closed: p.when, closeK: p.k, updated: now }); r.closed++; }
+            else if (!m.retired) { Object.assign(m, { retired: true, done: { how, when: p.when }, doneK: p.k, updated: now }); r.done++; }
+        }
+    }
+    for (const x of asList(data.plans).slice(0, 4)) {
+        const p = proof(x), text = clampText(str(x?.what ?? x?.text, 2000), LIMITS.thread);
+        if (!p || !text) { r.refused++; continue; }
+        const d = str(x.when, 80), at = dateFor(d, p), w = stems(text);
+        const same = (t) => overlap(stems(`${t.title} ${current(t)} ${t.resolution || ''}`), w) >= 0.6;
+        if (st.threads.some((t) => !t.merged && same(t) && (t.status === 'open' || p.at == null || (storyMinutes(t.closed) ?? Infinity) >= p.at))) { r.refused++; continue; }
+        // its time is long past, or lies before it was even said: not a plan any more
+        if (at != null && ((nowAt != null && nowAt - at > 2880) || (p.at != null && at < p.at - 60))) { r.refused++; continue; }
+        const v = { text: at != null ? text.replace(/,?\s+(?:tonight|today|tomorrow|this (?:evening|afternoon)|in (?:an?|one|two|three|four|five|six|\d+) (?:hours?|days?|weeks?|months?))(?=[.!]?$)/i, '') : text, k: p.k };
+        if (p.k == null && p.p) v.p = p.p.slice();
+        st.threads.push({ id: newId(st, 't'), title: planTitle(v.text), plan: true, who: names(x.who), status: 'open', opened: p.when, due: at != null ? d : '', dueAt: at, v: [v], created: now, updated: now });
+        r.plans++;
+    }
+    return r;
+}
+/** "Frigga will personally present the compact to Odin before Thor arrives" → its first few words. */
+function planTitle(t) { const w = t.replace(/[.!]+$/, '').split(/\s+/); return w.length <= 12 ? w.join(' ') : `${w.slice(0, 10).join(' ').replace(/[,;:]$/, '')}…`; }
+
+// ───────────────────────────── 1.16: the leak check ─────────────────────────────
+
+/**
+ * What a reply might be giving away: for each person in it, the parts of the story they weren't there for that share
+ * words with the reply which they never heard anywhere. Null when there's nothing to ask (most replies).
+ */
+/** Words anybody says: sharing these with a scene gives nothing away. */
+const EVERYDAY = stems('able actually afford again ago all almost alone along already also always another answer any anyone anything arm around arrive ask away back bad bag bed behind believe below beside better big bit both bottle boy break bring brought build building call called came can\'t cannot care carry chair change check choice clean clear close closed come cool corner cost couldn\'t cut dark day deal decide decided deserve did didn\'t different doesn\'t doing don\'t done door down drink drive drop each early easy eat edge eight else end enough even ever every everybody everyone everything exactly eyes face fact fair fall far feel felt few fight file fill find fine first five floor follow food foot forget forty four free front full gave get getting girl give given glad glass goes going gone good got great grew ground guess guy hadn\'t half hand handle hands happen hard hasn\'t hate haven\'t head hear heard help her here him hold home honest hope hour house however hung hurt i\'d i\'ll i\'m i\'ve idea immediately instead isn\'t it\'ll it\'s itself job just keep kept kid kind knee knew know large last late later learn learned least leave leaving left leg less let light like line listen little live long look lost lot low make man matter may mean mind mine minute moment more morning most move much must myself name near need never new next nice night nine none nothing notice now number off often okay old once one only open opened opinion order other our out outside over own part pay people perhaps person pick picked picture piece place plan play please point properly promise purpose put question quick quiet quite real really reason remember rest right room round row run said same saw say saying second see seem seen send sense sensible sent set seven she\'ll she\'s short should shouldn\'t show side simple sit six sleep slow small smart someone something sometimes somewhere soon sorry sort speak spoke stand start state stay still stood stop story strange stuff such sure take taken talk tell ten than thank that that\'s their them then there they they\'ll they\'re thick thing think third this those thought three through time today together told tomorrow tonight too took top touch tree true trust try trying turn twelve twenty twice two under understand until upon use used usually very voice wait waiting walk want wanted warm was wasn\'t watch water way we\'ll we\'re we\'ve wear week well went were weren\'t what whatever when where whether which while who whoever whole why wife will wish without woman women won\'t word work world worse worst worth would wouldn\'t write writing written wrong wrote year yes yesterday yet you you\'d you\'ll you\'re you\'ve young your yours');
+export function leakContext(st, info, i, user = '', { back = 120, budget = 13000, people = 4 } = {}) {
+    const x = info[i];
+    if (!x?.usable || x.user) return null;
+    const all = info.map((y) => y.text || '').join('\n');
+    const cast = castOf(info);
+    const nar = narrationOf(x.text);
+    // somebody who walks in for the first time in this reply isn't in any list yet, and has missed everything
+    const acts = voicesIn(x.text, all, ACTOR_RE).map((n) => inCast(n, cast) || n);
+    const fresh = acts.filter((n) => !hasWho(cast, n) && isName(n) && (nar.match(new RegExp(`(^|[^\\p{L}])${escRe(nameWordsOf(n)[0] || n)}(?=$|[^\\p{L}])`, 'gu')) || []).length >= 2);
+    const who = unionWho(fresh, x.here || [], acts.filter((n) => hasWho(cast, n))).filter((n) => !sameWho(n, user) && (actsIn(nar, n) || nameWordsOf(n).some((w) => mentions(nar, w))));
+    if (!who.length) return null;
+    const nm = new Set(cast.flatMap((c) => [...stems(c)]));
+    // what's said out loud (or thought, in italics) gives things away; the scenery around it doesn't
+    const names = unionWho(cast, fresh), ps = x.text.split(/\n+/).filter((p) => p.trim());
+    const quotes = ps.map((p, j) => ({ t: (p.match(/"[^"\n]+"?|“[^”\n]+”?|\*[^*\n]+\*/g) || []).join('\n'), by: null, j })).filter((q) => q.t);
+    for (const q of quotes) q.by = speakerAt(ps, q.j, names, x.text);
+    let reply, proper;
+    const enough = (ws) => ws.length >= 2 || ws.some((w) => proper.has(w));
+    const prior = info.filter((y) => y.usable && y.i < i && y.here);
+    const df = new Map();
+    for (const y of prior) for (const w of y.st || (y.st = stems(y.text))) df.set(w, (df.get(w) || 0) + 1);
+    const rare = Math.max(4, prior.length * 0.12);
+    const facts = [...activeMemories(st), ...visibleTimeline(st)];
+    const out = [];
+    for (const n of who.slice(0, people)) {
+        // the lines that are, or could be, theirs
+        const said = quotes.filter((q) => !q.by || sameWho(q.by, n)).map((q) => q.t).join('\n');
+        if (!said) continue;
+        reply = new Set([...stems(said)].filter((w) => !nm.has(w)));
+        proper = new Set([...stems((said.match(/(?<=[\p{Ll},;] )\p{Lu}[\p{L}’'-]{2,}/gu) || []).join(' '))]);
+        const heard = prior.filter((y) => hasWho(y.here, n)), missed = prior.filter((y) => y.i >= i - back && !hasWho(y.here, n));
+        const known = new Set(heard.flatMap((y) => [...y.st]));
+        for (const f of facts) if (hasWho(knowersOf(f, cast), n)) for (const w of stems(f.event ?? current(f))) known.add(w);
+        const novel = (set) => [...reply].filter((w) => set.has(w) && !known.has(w) && !EVERYDAY.has(w) && (df.get(w) || 0) <= rare);
+        const ms = missed.map((y) => ({ y, w: novel(y.st) })).filter((z) => z.w.length);
+        const fs = facts.map((f) => { const k = knowersOf(f, cast), w = f.event ?? current(f); return { f, w: k && !hasWho(k, n) && !hasWho(f.about, n) ? novel(stems(w)) : [], text: w }; }).filter((z) => z.w.length);
+        if (!enough([...new Set([...ms, ...fs].flatMap((z) => z.w))])) continue;
+        const score = (z) => z.w.length + (z.y ? 1.5 * Math.max(0, 1 - (i - z.y.i) / 25) : 0);
+        // the messages that between them hold the most of these words, recent ones first
+        const top = [], got = new Set();
+        while (top.length < 5) {
+            const z = ms.filter((y) => !top.includes(y)).map((y) => ({ y, s: y.w.filter((w) => !got.has(w)).length ? score({ ...y, w: y.w.filter((w) => !got.has(w)) }) : 0 })).sort((a, b) => b.s - a.s)[0];
+            if (!z || !z.s) break;
+            top.push(z.y); for (const w of z.y.w) got.add(w);
+        }
+        const picked = top.map((z) => z.y).sort((a, b) => a.i - b.i);
+        const near = heard.map((y) => ({ y, s: [...reply].filter((w) => y.st.has(w) && (df.get(w) || 0) <= rare).length })).filter((z) => z.s).sort((a, b) => b.s - a.s || b.y.i - a.y.i).slice(0, 3).map((z) => z.y);
+        out.push({ n, words: [...new Set([...ms, ...fs].flatMap((z) => z.w))].slice(0, 14), missed: picked, facts: fs.sort((a, b) => score(b) - score(a)).slice(0, 6).map((z) => z.f), heard: [...new Set([...near, ...heard.slice(-2)])].sort((a, b) => a.i - b.i) });
+    }
+    if (!out.length) return null;
+    const total = out.reduce((a, p) => a + p.missed.length + p.heard.length, 0) || 1;
+    return { i, key: x.key, reply: x.text, all: names, people: out, cut: Math.max(500, Math.min(3000, Math.floor(budget / total))) };
+}
+export function leakRequest(c, { user, char }) {
+    // the part of a long message around the words that matter
+    const cut = (t, ws) => {
+        if (t.length <= c.cut) return t;
+        const low = t.toLowerCase(), at = Math.min(...ws.map((w) => low.indexOf(w.slice(0, 5))).filter((n) => n >= 0), t.length);
+        const from = Math.max(0, Math.min(t.length - c.cut, (at === t.length ? 0 : at) - Math.floor(c.cut / 3)));
+        return `${from ? '[…] ' : ''}${t.slice(from, from + c.cut)}${from + c.cut < t.length ? ' […]' : ''}`;
+    };
+    const system = `You check one new reply in a roleplay between ${user} (played by the user) and ${char} (played by the AI, along with everyone else) for one kind of mistake: a character knowing something they have no way of knowing.
+
+For each person below you get what they were NOT there for, and what they did hear. Find the lines of the reply where that person says, thinks or acts on something specific from a part they missed, and that nobody told them in what they heard.
+
+First work out who says or thinks the line. When it only says "he" or "she", look at whose action comes just before it. Everyone in this reply: ${c.all.filter((n) => nameWordsOf(n).some((w) => mentions(c.reply, w))).join(', ')}. If it's somebody you got no list for, leave the line out.
+
+Not a mistake:
+- They say where they have it from (a file, a report, another person), and that source could well have it.
+- They were told it, or it was said in front of them, in what they heard or earlier in the reply itself.
+- They ask about it, guess, or infer it from what's in front of them.
+- It's their own past, work, family or opinion.
+- The narrator mentions it to the reader, without the person saying or thinking it.
+- The same word turns up in both ("comforting", "speaker", a dish on a menu). It has to be the same specific fact, not the same word.
+
+Most replies have no mistake: then return an empty list. Copy "line" (3 to 20 words) from the reply exactly, and "words" (3 to 15 words) exactly from the missed message or recorded fact it gives away, with its number in "msg" or its id in "id".
+
+Return ONLY JSON: {"leaks": [{"who": "<name>", "line": "<copied from the reply>", "what": "<what they shouldn't know, under 15 words>", "msg": 61, "words": "<copied from the missed part>"}]}`;
+    const parts = c.people.map((p) => `# ${p.n}
+
+## ${p.n} was NOT there for
+${p.missed.map((y) => `#${y.i} · ${y.name}\n${cut(y.text, p.words)}`).join('\n\n') || '(see the facts)'}${p.facts.length ? `\n\n## Recorded facts ${p.n} doesn't know\n${p.facts.map((f) => `${f.id} | ${f.event ?? current(f)}`).join('\n')}` : ''}
+
+## ${p.n} did hear
+${p.heard.map((y) => `#${y.i} · ${y.name}\n${cut(y.text, p.words)}`).join('\n\n') || '(nothing before this reply)'}`);
+    return [{ role: 'system', content: system }, { role: 'user', content: `${parts.join('\n\n')}\n\n# The new reply (#${c.i})\n${c.reply}\n\nReturn only the JSON object.` }];
+}
+/**
+ * 1.17.1: is a claimed leak worth showing? Of the first 16 shown, none was one: a shared word ("comforting", "speaker"),
+ * a dinner menu, lines somebody else said. The page itself has to show this person saying it, and the line has to share
+ * two telling words with the very passage it's said to give away.
+ */
+export function leakStrict(who, line, source, reply, names) {
+    const flat = (t) => (String(t || '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || []).join(' ');
+    const by = speakerOf({ reply, all: names }, flat(line), flat);
+    const nm = new Set(names.flatMap((n) => [...stems(n)])), src = stems(source);
+    const shared = [...stems(line)].filter((w) => src.has(w) && !nm.has(w));
+    return { by, shared, ok: !!by && sameWho(by, who) && shared.length >= 2 && shared.some((w) => !EVERYDAY.has(w)) };
+}
+/** Whose line it is: the one acting in its paragraph, or else in the nearest paragraph before it. Null when the page doesn't show. */
+function speakerOf(c, line, flat) {
+    const ps = c.reply.split(/\n+/).filter((p) => p.trim());
+    const i = ps.findIndex((p) => flat(p).includes(line));
+    return i < 0 ? null : speakerAt(ps, i, c.all, c.reply);
+}
+function speakerAt(ps, i, names, all) {
+    for (let j = i; j >= Math.max(0, i - 2); j--) {
+        const who = unionWho(voicesIn(ps[j], all, ACTOR_RE).map((n) => inCast(n, names)).filter(Boolean));
+        if (who.length === 1) return who[0];
+        if (who.length) return null; // several: the model's reading stands
+    }
+    return null;
+}
+/** Keeps what can be checked: the line is in the reply, the source is in something that person missed. @returns list, or null when unreadable */
+export function readLeaks(c, data) {
+    if (!data || !Array.isArray(data.leaks)) return null;
+    const flat = (t) => (String(t || '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || []).join(' ');
+    const reply = flat(c.reply), out = [];
+    for (const x of data.leaks) {
+        const line = flat(x?.line), w = flat(x?.words), by = line ? speakerOf(c, line, flat) : null;
+        // the page says who's speaking: that counts over the model's guess
+        const p = c.people.find((y) => sameWho(y.n, by || x?.who || ''));
+        if (!p || line.split(' ').length < 2 || !reply.includes(line) || w.split(' ').length < 2) continue;
+        const m = p.missed.find((y) => y.i === Number(String(x.msg ?? '').replace(/^#/, '') || NaN) && flat(y.text).includes(w)) || p.missed.find((y) => flat(y.text).includes(w));
+        const f = m ? null : p.facts.find((y) => (!x.id || y.id === String(x.id)) && flat(y.event ?? current(y)).includes(w));
+        if (!m && !f) continue;
+        if (!leakStrict(p.n, x.line, m ? m.text : f.event ?? current(f), c.reply, c.all).ok) continue;
+        if (p.heard.some((y) => flat(y.text).includes(w)) || out.some((y) => y.who === p.n && (flat(y.line).includes(line) || line.includes(flat(y.line))))) continue;
+        out.push({ strict: 1, who: p.n, line: str(x.line, 200), what: str(x.what, 160), ...(m ? { msg: m.i } : { id: f.id }) });
+    }
+    return out.slice(0, 5);
+}
+
+
+// ───────────────────────────── 1.18: chapters, the shelf, scenes somebody missed ─────────────────────────────
+
+export const chapterNow = (st) => st?.chapterN ?? 1;
+/** Entries from before 1.18 get their chapter: made before this chapter's chat began, they're from the one before. Once. */
+export function tagChapters(st, began) {
+    if (st.chV) return 0;
+    st.chV = 1;
+    const n = chapterNow(st);
+    if (!(n > 1) || !began) return 0;
+    let c = 0;
+    for (const x of [...st.memories, ...st.threads, ...st.timeline, ...st.scenes]) if (x.ch == null && x.created && x.created < began) { x.ch = n - 1; c++; }
+    return c;
+}
+
+/** This chat's shelved memories. The archive file is shared by the story's chapters and branches; the list of uids is this chat's own. */
+let viewCache = {};
+export function shelfOf(st, archive) {
+    if (!st?.shelf?.length || !archive) return [];
+    const live = st.memories.map(uidOf).join();
+    const c = viewCache;
+    if (c.a === archive.shelf && c.n === st.shelf.length && c.live === live && c.last === st.shelf[st.shelf.length - 1]) return c.v;
+    const want = new Set(st.shelf);
+    for (const m of st.memories) want.delete(uidOf(m));
+    const v = asList(archive.shelf).filter((m) => want.has(uidOf(m))).map((m) => ({ ...m, shelved: true, retired: false }));
+    viewCache = { a: archive.shelf, n: st.shelf.length, live, last: st.shelf[st.shelf.length - 1], v };
+    return v;
+}
+/** The memory as recall sees it: what's in the chat, and what's on the shelf (first: it's older). Not for changing. */
+export function withShelf(st, archive) {
+    const s = shelfOf(st, archive);
+    return s.length ? { ...st, memories: [...s, ...st.memories] } : st;
+}
+/** What a chapter change puts on the shelf: small enough, not pinned, and not one of the kinds that always count. */
+export function shelfCandidates(st, level = 1) {
+    if (!(level > 0)) return [];
+    const pinnedB = new Set(st.bundles.filter((b) => b.pin).map((b) => b.id));
+    return activeMemories(st).filter((m) => !m.pin && !ALWAYS(m) && !pinnedB.has(m.bundle) && !m.until && (m.imp || 1) <= level);
+}
+/** Takes these out of the memory and onto the shelf list. @returns the memories, for the archive file */
+export function shelve(st, ids) {
+    const want = new Set(ids), out = [];
+    st.memories = st.memories.filter((m) => { if (!want.has(m.id) || m.retired) return true; out.push(structuredClone(m)); return false; });
+    st.shelf = [...new Set([...st.shelf, ...out.map(uidOf)])];
+    return out;
+}
+export function unshelve(st, archive, uid) {
+    const x = asList(archive?.shelf).find((y) => uidOf(y) === uid);
+    if (!x || !st.shelf.includes(uid)) return null;
+    st.shelf = st.shelf.filter((u) => u !== uid);
+    const live = st.memories.find((y) => uidOf(y) === uid);
+    if (live) return live;
+    const copy = structuredClone(x);
+    if (st.memories.some((y) => y.id === copy.id)) copy.id = newId(st, 'm');
+    if (copy.bundle && !bundleOf(st, copy)) delete copy.bundle;
+    copy.updated = Date.now();
+    st.memories.push(copy);
+    return copy;
+}
+/** What a carried chat no longer needs: the bookkeeping of messages that stayed in the old chapter. */
+export function pruneKeys(st, keys) {
+    for (const f of ['done', 'breaks', 'whoDone', 'times']) if (st[f] && typeof st[f] === 'object') st[f] = Object.fromEntries(Object.entries(st[f]).filter(([k]) => keys.has(k)));
+    st.leaks = {};
+}
+
+/** Everything recorded about chapter `n`, for its summary: scenes, events, what was settled. */
+export function chapterMaterial(st, archive, n, info, { max = 36000, tail = 6000, began = 0, ended = Infinity, bare = max } = {}) {
+    const here = (x) => (x.ch ?? chapterNow(st)) === n;
+    const who = castOf(info), live = new Set(st.scenes.map(uidOf));
+    const old = asList(archive?.scenes).filter((s) => !live.has(uidOf(s)) && (s.ch != null ? s.ch === n : n === chapterNow(st) && began && s.created >= began && s.created <= (ended || Infinity) + 6e5));
+    const scenes = [...old, ...st.scenes.filter(here)].sort((a, b) => (whenAt(a, 'from', 'fromAt') ?? 0) - (whenAt(b, 'from', 'fromAt') ?? 0));
+    const events = visibleTimeline(st).filter(here);
+    const closed = st.threads.filter((t) => t.status === 'closed' && !t.merged && t.resolution && here(t));
+    const line = (s, full) => `- ${s.from ? `${span(s.from, s.to)} · ` : ''}${s.where ? `${s.where}: ` : ''}${full ? s.text : s.gist || clampText(s.text, 300)}${whoTag(s, who)}`;
+    let full = scenes.length, sc = scenes.map((s) => line(s, true));
+    // too long for the model: the oldest scenes go down to one line each
+    for (let i = 0; i < scenes.length && sc.join('\n').length > max * 0.7; i++) { sc[i] = line(scenes[i], false); full--; }
+    const parts = [];
+    if (sc.length) parts.push(`# Scenes of this chapter, in order\n${sc.join('\n')}`);
+    if (events.length) parts.push(`# Events of this chapter\n${events.map((e) => `- ${e.when ? `${e.when}: ` : ''}${e.event}${whoTag(e, who)}`).join('\n')}`);
+    if (closed.length) parts.push(`# Settled in this chapter\n${closed.map((t) => `- ${t.title}: ${t.resolution}`).join('\n')}`);
+    let last = '';
+    const room = sc.length ? tail : bare - 2000; // nothing recorded: the chat itself is all there is
+    for (let i = info.length - 1; i >= 0; i--) {
+        const x = info[i];
+        if (!x.usable) continue;
+        const t = `${x.name}: ${x.text}`;
+        if (last.length + t.length > room) { if (!last) last = t.slice(-room); break; }
+        last = `${t}\n\n${last}`;
+    }
+    if (last) parts.push(`# How the chapter ends, word for word\n${last.trim()}`);
+    return { text: parts.join('\n\n').slice(0, max + room), scenes: scenes.length, events: events.length, detailed: full };
+}
+/** People who are around all the time: their names would bring a summary back in every scene. */
+export function mainPeople(info, extra = []) {
+    const xs = info.filter((x) => x.usable && x.here), cut = Math.max(3, xs.length * 0.12);
+    return unionWho(extra, castOf(info).filter((n) => xs.filter((x) => hasWho(x.here, n)).length >= cut));
+}
+export function chapterRequest({ user, char, n, material, before = [], note = '' }) {
+    const system = `You write the summary of one chapter of a long roleplay between ${user} (played by the user) and ${char} (played by the AI, along with everyone else). It goes in a lorebook, so that later chapters remember what happened in this one. Details are kept somewhere else: this is the general picture.
+
+"summary": 150 to 250 words, past tense, plain prose, one or two paragraphs. What happened in this chapter, in order: the turning points, what changed between people, what was agreed or found out, with names, places and dates where they matter. End with how the chapter closes. Someone who never read it should understand what later scenes refer to.
+- Only this chapter. What came before it gets half a sentence at most, when the chapter makes no sense without it.
+- Leave out small talk, meals, clothes, and lists of open plans or promises (those are tracked elsewhere and will change).
+- Only what the material says. Don't invent, judge or soften. When two parts disagree, the word-for-word ending counts, then the later one.
+
+"title": three to six words naming what this chapter was about.
+
+"secrets": things in this chapter that some of the people don't know, one line each: "Only Loki and Cass know that …". Use the [known by …] notes. At most four, the ones that would matter if they slipped. An empty list is fine.
+
+"keys": four to eight words or short phrases a later scene would use when it comes back to this chapter: a place, an object, an event, a person met only here ("mirror call", "Avengers Compound", "the compact"). Never a main character's name alone, never an everyday word.
+
+Return ONLY JSON: {"title": "…", "summary": "…", "secrets": ["…"], "keys": ["…"]}`;
+    const u = `This is chapter ${n}.${before.length ? `\n\n# Earlier chapters (already summarized; don't repeat them)\n${before.map((b) => `- ${b}`).join('\n')}` : ''}\n\n${material}\n\n${note ? `An earlier try wasn't right. This time: ${note}\n\n` : ''}Return only the JSON object.`;
+    return [{ role: 'system', content: system }, { role: 'user', content: u }];
+}
+/** Keywords that are safe to keep: not a main character, not an everyday word, not a fragment. */
+export function goodKeys(list, main = []) {
+    const mainW = new Set(main.flatMap((x) => String(x).toLowerCase().split(/\s+/)));
+    const seen = new Set(), out = [];
+    for (const raw of asList(list)) {
+        const k = str(raw, 40).replace(/^["'“”]+|["'“”.,]+$/g, '').replace(/^(?:the|a|an)\s+/i, '').trim(), low = k.toLowerCase();
+        const ws = low.split(/\s+/).filter(Boolean);
+        if (k.length < 4 || seen.has(low) || ws.every((w) => mainW.has(w.replace(/['’]s$/, ''))) || (ws.length === 1 && k === low && k.length < 6) || (ws.length === 1 && [...stems(low)].every((w) => EVERYDAY.has(w)))) continue;
+        seen.add(low); out.push(k);
+    }
+    return out.slice(0, 8);
+}
+/** @returns {{title, text, keys}|null} `text` is the summary with its line of secrets, ready to edit */
+export function readChapter(data, main = []) {
+    const sum = str(data?.summary, 3000);
+    if (sum.length < 120) return null;
+    const secrets = asList(data.secrets).map((x) => str(x, 240)).filter(Boolean).slice(0, 4);
+    return { title: str(data.title, 80).replace(/^chapter\s*\d+\s*[:·-]\s*/i, '') || 'Untitled', text: secrets.length ? `${sum}\n\nNot everyone knows: ${secrets.map((x) => (/[.!?]$/.test(x) ? x : `${x}.`)).join(' ')}` : sum, keys: goodKeys(data.keys, main) };
+}
+/** The lorebook entry's content for a chapter. */
+export const chapterContent = (n, title, text) => `[Chapter ${n}: ${title}. A summary of what happened then, for the narrator, not for the characters: each of them knows only what they were there for or have been told.]\n${text.trim()}`;
+/**
+ * Writes a chapter's summary into a lorebook's data (replacing that chapter's earlier one), and sets which are always on:
+ * the newest `always`; older ones come back on their keywords. `make` gives a blank entry.
+ */
+export function putChapter(data, { n, title, text, keys }, make) {
+    let e = Object.values(data.entries).find((x) => x.chronicleChapter === n);
+    if (!e) e = make(data);
+    if (!e) return null;
+    Object.assign(e, { comment: `Chapter ${n} · ${title}`, key: keys.length ? keys.slice() : [title], keysecondary: [], content: chapterContent(n, title, text), disable: false, addMemo: true, selective: true, excludeRecursion: true, preventRecursion: true, order: 80 + Math.min(n, 15), position: 0, chronicleChapter: n });
+    return e;
+}
+export function setAlways(data, always = 3) {
+    const es = Object.values(data.entries).filter((x) => x.chronicleChapter && !x.disable).sort((a, b) => b.chronicleChapter - a.chronicleChapter);
+    es.forEach((e, i) => { e.constant = i < Math.max(0, always); });
+    return es.map((e) => e.chronicleChapter);
+}
+export const chaptersIn = (data) => Object.values(data?.entries || {}).filter((x) => x.chronicleChapter && !x.disable && String(x.content || '').trim());
+
+/**
+ * 1.18: older parts of the chat that nobody in the scene (but the user's character) was there for, with what to put in
+ * their place: Chronicle's own record of them. Only read parts, only ones it has a record of, never the newest `keep`.
+ * @returns {{from: number, to: number, count: number, text: string}[]} chat indices, both included
+ */
+export function missedParts(st, info, user = '', { keep = 12, min = 3 } = {}) {
+    const xs = info.filter((x) => x.usable), last = xs[xs.length - 1];
+    if (!last?.here) return [];
+    const now = last.here.filter((n) => !sameWho(n, user));
+    if (!now.length) return [];
+    const who = castOf(info), out = [];
+    const gone = xs.map((x, i) => i < xs.length - keep && !!x.here && !!st.done[x.key] && now.every((n) => !hasWho(x.here, n)) && !now.some((n) => actsIn(narrationOf(x.text), n)));
+    for (let i = 0; i < xs.length; i++) {
+        if (!gone[i]) continue;
+        let j = i; while (j + 1 < xs.length && gone[j + 1]) j++;
+        const part = xs.slice(i, j + 1);
+        i = j;
+        if (part.length < min) continue;
+        const keys = new Set(part.map((x) => x.key));
+        const scenes = st.scenes.filter((s) => (s.keys || []).filter((k) => keys.has(k)).length >= Math.max(2, (s.keys || []).length * 0.6));
+        const events = visibleTimeline(st).filter((e) => keys.has(e.k));
+        const facts = activeMemories(st).filter((m) => m.type !== 'relationship' && m.v.some((v) => keys.has(v.k)));
+        // a part Chronicle has hardly anything on stays as it is: leaving it out would lose it
+        const inScenes = new Set(scenes.flatMap((s) => s.keys));
+        if (part.filter((x) => inScenes.has(x.key)).length < part.length * 0.6 && events.length < 2) continue;
+        const names = now.length > 2 ? `${now.slice(0, -1).join(', ')} and ${now[now.length - 1]}` : now.join(' and ');
+        const lines = [...scenes.map((s) => `- ${s.text}${whoTag(s, who)}`), ...events.map((e) => `- ${e.event}${whoTag(e, who)}`), ...facts.map((m) => `- ${current(m)}${whoTag(m, who)}`)];
+        const from = part[0], to = part[part.length - 1];
+        out.push({ from: from.i, to: to.i, count: part.length, text: `[${part.length} messages are left out here${from.time ? ` (${span(from.time, to.time)}${from.place ? `, ${from.place}` : ''})` : ''}: ${names} ${now.length > 1 ? "weren't" : "wasn't"} there. For the narrator only, what happened in them:\n${lines.join('\n')}\nNone of it is known to ${names} unless it's told on the page.]` });
+    }
+    return out;
+}
+
+/** Shelved memories the reading model named by id come back into the active list, so the change has something to land on. */
+export function bringBack(st, archive, ids) {
+    const want = new Set(asList(ids).map(String));
+    let n = 0;
+    if (want.size) for (const m of shelfOf(st, archive)) if (want.has(m.id) && unshelve(st, archive, uidOf(m))) n++;
+    return n;
+}
+
+
+// ───────────────────────────── 1.19: the whole chapter read, a page per main character, key scenes, original passages ─────────────────────────────
+
+const sentencesOf = (t) => String(t || '').split(/\n+|(?<=[.!?;])\s+/).map(stems).filter((x) => x.size >= 3);
+/** Does one line (or two in a row) of what's already sent say this too? */
+const isCovered = (text, said) => {
+    const w = stems(text);
+    if (w.size < 3) return false;
+    const share = (b) => { let n = 0; for (const x of w) if (b.has(x)) n++; return n / w.size; };
+    return said.some((b, i) => share(b) >= 0.6 || (said[i + 1] && share(new Set([...b, ...said[i + 1]])) >= 0.7));
+};
+
+/** The chapter as a script: every message whole, numbered; when, where and who's there whenever that changes. */
+export function chapterScript(info, user = 'User') {
+    let was = '';
+    return info.filter((x) => x.usable).map((x) => {
+        const at = [x.time, x.place, x.here?.length ? `there: ${x.here.join(', ')}` : ''].filter(Boolean).join(' · ');
+        const head = at && at !== was ? `[${at}]\n` : '';
+        if (at) was = at;
+        return { i: x.i, text: `${head}#${x.i} ${x.user ? user : x.name}: ${x.text}` };
+    });
+}
+/** Cut into parts of at most `room` characters, between messages. */
+export function scriptParts(script, room) {
+    const out = [];
+    let cur = [], n = 0;
+    for (const s of script) {
+        const t = s.text.length > room ? { ...s, text: `${s.text.slice(0, room - 20)} […]` } : s;
+        if (cur.length && n + t.text.length > room) { out.push(cur); cur = []; n = 0; }
+        cur.push(t); n += t.text.length + 2;
+    }
+    if (cur.length) out.push(cur);
+    return out.map((p) => ({ from: p[0].i, to: p[p.length - 1].i, text: p.map((x) => x.text).join('\n\n') }));
+}
+/** How many of the newest messages the next chapter opens with: the whole last scene, within `budget` characters, at least `min`. */
+export function lastSceneCount(info, st, { min = 5, budget = 32000, gapMin = 90 } = {}) {
+    const xs = info.filter((x) => x.usable);
+    const sc = scenesOf(info, st, { gapMin, maxLen: 9999 }).pop(), start = sc ? sc.start : 0;
+    let n = 0, size = 0;
+    for (let i = xs.length - 1; i >= 0; i--) {
+        size += xs[i].text.length;
+        if (n >= min && (xs[i].i < start || size > budget)) break;
+        n++;
+    }
+    return n;
+}
+
+export const PAGE_KINDS = [['knows', 'Knows'], ['unaware', "Doesn't know"], ['hides', 'Is keeping back'], ['revealed', 'Has revealed'], ['agreed', 'Has agreed to or promised'], ['stands', 'Where things stand']];
+export function handoverRequest({ user, char, n, people, material, whole = true, pages = [], before = [], note = '' }) {
+    const system = `You prepare the handover from one chapter of a long roleplay to the next. ${user} is played by the user (earlier in the text the same character can go by a slightly different name). ${char} and everyone else are played by an AI that will NOT see this chapter any more, only what you write. What you get wrong or leave vague will go wrong in the story.
+
+You write two things.
+
+1. "summary": what happened in this chapter, 150 to 250 words, past tense, plain prose, in order. The turning points, where and when each one happened, what was agreed or found out, how the chapter closes. Only this chapter. No small talk, no clothes, no meals. "title": three to six words. "keys": four to eight specific words or phrases a later scene would use when it comes back to this chapter (a place, an object, an event), never a main character's name alone.
+
+2. "pages": one page for each of: ${people.join(', ')}. A page says how things stand for that person at the END of the chapter. It doesn't retell events. Each line has a "kind":
+- "knows": what they know that matters: what they were told, saw or worked out about the others.
+- "unaware": what they do NOT know yet, although it matters. Before you write one, look through the whole chapter for a place where they were told. If they know part of it, say which part they know and which part is missing.
+- "hides": what they are keeping back, and from whom.
+- "revealed": what they have told about themselves, and to whom.
+- "agreed": what they agreed to, promised, or were ordered to do. The exact terms: who set them, for whom, by when, and what happens otherwise.
+- "stands": where they stand with the others now, and what's still open for them.
+Rules for the lines:
+- Name the thing itself. Never "the truth about himself", "her secret", "his identity", "the conditions". Write what it is: "Doesn't know he was born a Frost Giant. Does know he led the invasion of New York and spent twelve years in the dungeons."
+- One fact per line, at most 30 words, names instead of "he" and "she" where it could be read two ways. At most 14 lines a page, the ones that would do damage if somebody got them wrong.
+- "msg" is the number of the message that shows it. For a line kept from the page as it was, null.
+- ${user}'s page holds only facts that were said or shown. Not what ${user} feels, wants or will do: that's the user's to decide.
+- When two places disagree, the later one counts.${pages.length ? '\n- You get each page as it stood before this chapter. Keep the lines that are still true, change the ones that changed, drop the ones that no longer matter or are no longer true.' : ''}
+
+Return ONLY JSON: {"title": "…", "summary": "…", "keys": ["…"], "pages": [{"name": "${people[0]}", "lines": [{"kind": "knows", "text": "…", "msg": 12}]}]}`;
+    const u = [`This is chapter ${n}.`,
+        before.length ? `# Earlier chapters (already summarized)\n${before.map((b) => `- ${b}`).join('\n')}` : '',
+        ...pages.map((p) => `# ${p.name}'s page as it stood before this chapter\n${p.text}`),
+        whole ? `# The whole chapter, word for word\n${material}` : material,
+        note ? `An earlier try wasn't right. This time: ${note}` : '',
+        'Return only the JSON object.'].filter(Boolean).join('\n\n');
+    return [{ role: 'system', content: system }, { role: 'user', content: u }];
+}
+/** @returns {{title, text, keys, pages: {name, text, from: {text, msg}[]}[]}|null} `from`: which message each line rests on, for checking */
+export function readHandover(data, { people, main = [], shown = null }) {
+    const text = str(data?.summary, 3000);
+    if (text.length < 120) return null;
+    const pages = [];
+    for (const name of people) {
+        const p = asList(data.pages).find((x) => sameWho(x?.name, name));
+        const lines = asList(p?.lines).map((x) => ({ kind: PAGE_KINDS.some(([k]) => k === x?.kind) ? x.kind : 'stands', text: str(x?.text, 300).replace(/^[-•]\s*/, ''), msg: Number.isInteger(Number(x?.msg)) && x.msg !== null && x.msg !== '' && (!shown || shown.has(Number(x.msg))) ? Number(x.msg) : null })).filter((x) => x.text).slice(0, 18);
+        if (!lines.length) continue;
+        const parts = PAGE_KINDS.map(([k, l]) => [l, lines.filter((x) => x.kind === k)]).filter(([, xs]) => xs.length);
+        pages.push({ name, text: parts.map(([l, xs]) => `${l}:\n${xs.map((x) => `- ${x.text}`).join('\n')}`).join('\n'), from: lines.map(({ text: t, msg }) => ({ text: t, msg })) });
+    }
+    return { title: str(data.title, 80).replace(/^chapter\s*\d+\s*[:·-]\s*/i, '') || 'Untitled', text, keys: goodKeys(data.keys, main), pages };
+}
+export function keyScenesRequest({ user, char, n, material, count = [4, 8], note = '' }) {
+    const system = `You pick out the scenes of one chapter of a roleplay that later chapters will come back to, and write a note on each. ${user} is played by the user; ${char} and everyone else by an AI that won't see this chapter any more. A note is only shown when one of its keywords comes up, so each has to make sense by itself.
+
+Pick ${count[0]} to ${count[1]} scenes, fewer if the text is short: where something was told, promised, decided, given, found out, or happened for the first time. Not every scene.
+
+For each:
+- "title": what people would call it later ("the walk home", "the hearing").
+- "text": 80 to 140 words, past tense. What happened and, above all, the details somebody could get wrong later: who said what to whom, the exact terms, what was handed over, what was admitted and what was left out. You may give one short line of dialogue word for word if it mattered. No mood, no scenery.
+- "when" and "where", as the text gives them.
+- "there": everyone who was present or on the call.
+- "keys": three to six specific words or short phrases that would come up when somebody refers back to it (a place, an object, a name used only here, an event). Never a main character's name, never an everyday word.
+- "from" and "to": the first and last message number.
+
+Return ONLY JSON: {"scenes": [{"title": "…", "text": "…", "when": "…", "where": "…", "there": ["…"], "keys": ["…"], "from": 1, "to": 9}]}`;
+    return [{ role: 'system', content: system }, { role: 'user', content: `This is chapter ${n}.\n\n${material}\n\n${note ? `An earlier try wasn't right. This time: ${note}\n\n` : ''}Return only the JSON object.` }];
+}
+export function readKeyScenes(data, main = [], max = 8) {
+    return asList(data?.scenes).map((x) => ({
+        title: str(x?.title, 80), text: str(x?.text, 1400), when: str(x?.when, 80), where: str(x?.where, 80),
+        there: names(x?.there).slice(0, 12), keys: goodKeys(x?.keys, main), from: Number(x?.from), to: Number(x?.to),
+    })).filter((x) => x.title && x.text.length >= 60).map((x) => (x.keys.length ? x : { ...x, keys: goodKeys([x.title], main) })).slice(0, max);
+}
+
+const BOOK_BASE = { keysecondary: [], disable: false, addMemo: true, selective: true, excludeRecursion: true, preventRecursion: true, position: 0 };
+/** One page per person; the page from before this chapter stays in the book, switched off. */
+export function putPage(data, { n, name, text }, make) {
+    const mine = Object.values(data.entries).filter((x) => x.chroniclePage && sameWho(x.chroniclePage, name));
+    let e = mine.find((x) => x.chronicleUpTo === n);
+    for (const x of mine) if (x !== e) { x.disable = true; x.chronicleOff = true; }
+    if (!e) e = make(data);
+    if (!e) return null;
+    delete e.chronicleOff;
+    return Object.assign(e, BOOK_BASE, { comment: `${name} · how things stand after chapter ${n}`, key: [name], constant: true, order: 96, chroniclePage: name, chronicleUpTo: n,
+        content: `[${name}, as things stood at the end of chapter ${n}. For the narrator: keep to it exactly; it counts over anything vaguer in the story memory. If the chat shows something changed since, the chat counts.]\n${text.trim()}` });
+}
+/** The chapter's key scenes; the ones from an earlier try at the same chapter are switched off. */
+export function putScenes(data, n, list, make) {
+    for (const x of Object.values(data.entries)) if (x.chronicleScene === n) { x.disable = true; delete x.chronicleScene; x.chronicleOld = n; x.comment = `(replaced) ${x.comment}`; }
+    let c = 0;
+    for (const s of list) {
+        const e = make(data);
+        if (!e) continue;
+        const at = [s.when, s.where].filter(Boolean).join(', ');
+        Object.assign(e, BOOK_BASE, { comment: `Chapter ${n} · scene · ${s.title}`, key: s.keys.length ? s.keys.slice() : [s.title], constant: false, order: 70, chronicleScene: n,
+            content: `[From chapter ${n}, ${s.title}${at ? ` (${at})` : ''}.${s.there.length ? ` There: ${s.there.join(', ')}; nobody else knows it unless they were told.` : ''}]\n${s.text.trim()}` });
+        c++;
+    }
+    return c;
+}
+export const pageText = (e) => String(e?.content || '').replace(/^\[[^\]]*\]\n/, '');
+/** The page of each person as it stood when chapter `n` began: the newest one from before it. */
+export function pagesFor(entries, n) {
+    const best = new Map();
+    for (const e of entries) {
+        if (!e.chroniclePage || !(e.chronicleUpTo < n) || (e.disable && !e.chronicleOff)) continue;
+        const k = [...best.keys()].find((x) => sameWho(x, e.chroniclePage)) ?? e.chroniclePage;
+        if (!best.has(k) || best.get(k).chronicleUpTo < e.chronicleUpTo) best.set(k, e);
+    }
+    return [...best.values()];
+}
+/**
+ * The chapters share one lorebook, so an earlier chapter opened again would read how it ends. This is what chapter `n` may see:
+ * nothing about itself or later ones, the pages as they stood when it began, and the newest `always` summaries before it.
+ */
+export function entriesForChapter(entries, n, always = 3) {
+    const pages = new Set(pagesFor(entries, n)), sums = entries.filter((e) => e.chronicleChapter && e.chronicleChapter < n && !e.disable).sort((a, b) => b.chronicleChapter - a.chronicleChapter);
+    const on = new Set(sums.slice(0, Math.max(0, always)));
+    return entries.filter((e) => (e.chroniclePage ? pages.has(e) : e.chronicleChapter ? e.chronicleChapter < n : e.chronicleScene ? e.chronicleScene < n : true))
+        .map((e) => (e.chroniclePage ? { ...e, disable: false, constant: true } : e.chronicleChapter ? { ...e, constant: on.has(e) } : e));
+}
+
+/** Earlier chapters cut into passages, for looking up what was really said. chapters: [{ n, info }] */
+export function passageIndex(chapters, size = 700) {
+    const list = [], df = new Map(), seen = new Set();
+    for (const { n, info } of chapters) {
+        for (const x of info) {
+            // the first messages of a chapter are copies of the last ones of the one before
+            if (!x.usable || seen.has(x.key)) continue;
+            seen.add(x.key);
+            let cur = '', at = 0;
+            const push = () => { const t = cur.trim(); cur = ''; if (t.length < 60) return; const w = stems(t); for (const y of w) df.set(y, (df.get(y) || 0) + 1); list.push({ n, i: x.i, at: at++, k: x.key, name: x.name, time: x.time, place: x.place, here: x.here, text: t, w }); };
+            for (const p of x.text.split(/\n{1,}/)) {
+                if (!p.trim() || /^[\s\-*_]+$/.test(p)) continue;
+                if (cur && cur.length + p.length > size) push();
+                cur += `${cur ? '\n' : ''}${p.trim().slice(0, size * 1.6)}`;
+            }
+            push();
+        }
+    }
+    const names0 = new Set(chapters.flatMap(({ info }) => castOf(info)).flatMap((n) => [...stems(n)]));
+    return { list, df, names: names0, N: list.length };
+}
+/**
+ * The passages this moment refers back to. ask: the newest message (what's being referred to); near: the one before it;
+ * hot: keys of messages the recalled memories come from; skip: keys of messages still in the chat.
+ */
+export function findPassages(ix, { ask = '', near = '', hot = new Set(), skip = new Set(), max = 3, budget = 2400 } = {}) {
+    if (!ix?.N) return [];
+    // what's said counts; scenery is alike everywhere ("the light", "his hand on the rail")
+    const spoken = (t) => (t.match(/["“][^"”]{2,}["”]|\*[^*\n]{8,}\*/g) || []).join('\n');
+    const askT = spoken(ask) || (ask.length > 350 ? '' : ask), A = stems(askT), B = stems(spoken(near).slice(-700));
+    const rare = (w) => { const d = ix.df.get(w) || 0; return d && !ix.names.has(w) && !EVERYDAY.has(w) ? Math.max(0, Math.log(ix.N / d) - 1.4) : 0; };
+    const back = PASSAGE_BACK.test(askT);
+    // "sling ring", "lava cake", "New York": two words side by side that only a few passages share
+    const pairs = wordPairs(askT).filter((x) => { const ws = x.split(' '); return !ws.some((w) => [...stems(w)].some((y) => ix.names.has(y) || EVERYDAY.has(y))) && ws.every((w) => stems(w).size) && (() => { let d = 0; for (const p of ix.list) if (p.text.toLowerCase().includes(x)) d++; return d && d <= Math.max(3, ix.N * 0.03); })(); });
+    const scored = [];
+    for (const p of ix.list) {
+        if (skip.has(p.k)) continue;
+        let s = 0, hits = 0;
+        for (const w of p.w) { const r = rare(w); if (!r) continue; if (A.has(w)) { s += r; hits++; } else if (B.has(w)) { s += r * 0.3; hits += 0.3; } }
+        if (!s) continue;
+        const low = p.text.toLowerCase(), two = pairs.filter((x) => low.includes(x)).length;
+        // single shared words are chance: it takes a phrase, or two telling words when the line is plainly about the past
+        if (!two && !(back && hits >= 2) && !(hot.has(p.k) && hits >= 1.3)) continue;
+        s += two * 2 + (hot.has(p.k) ? 2 : 0) + (/["“]/.test(p.text) ? 0.5 : 0);
+        scored.push({ p, s });
+    }
+    scored.sort((a, b) => b.s - a.s);
+    const out = [];
+    let used = 0;
+    const floor = Math.max(3.5, (scored[0]?.s || 0) * 0.65);
+    for (const { p, s } of scored) {
+        if (s < floor || out.length >= max) break;
+        if (out.some((y) => y.n === p.n && y.i === p.i) || used + p.text.length > budget) continue;
+        out.push(p); used += p.text.length;
+    }
+    return out.sort((a, b) => a.n - b.n || a.i - b.i);
+}
+const wordPairs = (t) => { const w = String(t).toLowerCase().match(/[\p{L}\p{N}'’-]+|[.,!?;:"“”*\n]/gu) || [], out = []; for (let i = 1; i < w.length; i++) if (w[i].length > 2 && w[i - 1].length > 2 && !STOP.has(w[i]) && !STOP.has(w[i - 1])) out.push(`${w[i - 1]} ${w[i]}`); return [...new Set(out)]; };
+const PASSAGE_BACK = /\b(?:remember|you (?:said|told|promised|asked|mentioned)|i (?:said|told you|promised|mentioned)|last (?:night|time|week)|yesterday|the other (?:day|night)|earlier|back when|that (?:night|day|time)|when (?:we|you|i)|still have|did you mean)\b/i;
+export const passagesBlock = (ps) => (ps.length ? ['[Word for word from earlier chapters, because this moment seems to touch on it. For the narrator: get the details right, don\'t repeat the lines. Only the people named were there.]',
+    ...ps.map((p) => `- Chapter ${p.n}, #${p.i}${p.time ? ` · ${p.time}` : ''}${p.place ? ` · ${p.place}` : ''}${p.here?.length ? ` · there: ${p.here.join(', ')}` : ''}\n${p.name}: ${p.text}`)].join('\n') : '');
