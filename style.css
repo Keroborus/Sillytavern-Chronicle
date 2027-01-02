@@ -499,3 +499,5 @@ html.chr-resizing #sheld { transition: none !important; }
 .chr-ch-scene > input { margin: 3px 0 0; }
 .chr-ch-scene details[open] { display: flex; flex-direction: column; gap: 8px; }
 .chr-ch-scene summary small { margin-left: 18px; }
+
+.chr-ch-stop { display: inline-block; width: auto; margin: 8px 0 0; padding: 4px 14px; }

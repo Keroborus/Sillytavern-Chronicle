@@ -909,7 +909,7 @@ function onChange(e) {
         if (!m) return;
         const k = ed.dataset.edit, v = ed.value;
         // 1.10.1: an editor left open elsewhere must not put back an older wording: only a real edit counts
-        if (k === 'text') { const t = v.trim(); if (t && t !== C.current(m) && t !== String(ed.defaultValue || '').trim()) m.v.push({ text: t, k: null }); }
+        if (k === 'text') { const t = v.trim(); if (t && t !== C.current(m) && t !== String(ed.defaultValue || '').trim()) C.pushHand(m, t); }
         else if (k === 'about') m.about = split(v);
         else if (k === 'keys') m.keys = split(v).slice(0, 6);
         else if (k === 'bundle') C.fileInto(st, v || null, [m.id]);
@@ -1098,7 +1098,7 @@ async function editMemoryPopup(m) {
     setWhen(m, f.when);
     if (m.retired !== true) C.fileInto(app.getState(), C.canBundle({ type: f.type }) ? f.bundle || null : null, [m.id]);
     Object.assign(m, { type: f.type, about: f.about, keys: f.keys, imp: f.imp, updated: Date.now() });
-    if (f.text !== C.current(m) && f.text !== shown) m.v.push({ text: f.text, k: null });
+    if (f.text !== C.current(m) && f.text !== shown) C.pushHand(m, f.text);
     done();
 }
 
@@ -1167,7 +1167,7 @@ async function threadOp(st, id, op) {
         setWho(th, f.who);
         th.title = f.title || th.title;
         if (f.due !== (th.due || '')) { th.due = f.due; th.dueAt = f.due ? dueAtOf(f.due) : null; th.dueHand = !!f.due; }
-        if (f.text && f.text !== C.current(th)) th.v.push({ text: f.text, k: null });
+        if (f.text && f.text !== C.current(th)) C.pushHand(th, f.text);
         if (th.status === 'closed' && f.res != null) th.resolution = f.res;
     }
     th.updated = Date.now();
@@ -1189,7 +1189,7 @@ async function eventOp(st, id, op) {
         setWho(ev, f.who);
         setWhen(ev, f.when);
         // your wording stays as it is; a changed date alone keeps the entry tied to its message, so it can still get its details
-        if (f.event !== ev.event) Object.assign(ev, { event: f.event, k: null, hand: true });
+        if (f.event !== ev.event) Object.assign(ev, { event: f.event, hand: true });
         st.timeline = C.sortTimeline(st.timeline);
     }
     done();
@@ -1454,7 +1454,7 @@ function bindColumn(el, c = col) {
             const ta = f.querySelector('textarea');
             const t = ta.value.trim();
             c.edit = null;
-            if (m && t && t !== C.current(m) && t !== String(ta.defaultValue || '').trim()) { m.v.push({ text: t, k: null }); m.updated = Date.now(); }
+            if (m && t && t !== C.current(m) && t !== String(ta.defaultValue || '').trim()) { C.pushHand(m, t); m.updated = Date.now(); }
             done();
             renderColumn(c);
         } else {

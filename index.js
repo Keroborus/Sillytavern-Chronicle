@@ -263,6 +263,8 @@ function reconcileNow() {
     // 1.19: the user's character under an earlier spelling (Cass, Cassie) is the same person
     st.aka = C.otherNames(inf, ctx().name1, st.aka);
     C.setAka(ctx().name1, st.aka);
+    const hand = C.fixHandLinks(st, inf);
+    if (hand.linked || hand.gone) { console.log(LOG, `hand-edited entries: ${hand.linked} linked to their message, ${hand.gone} retired (their message was deleted)`); save(); changed(); }
     const n = C.reconcile(st, live) + C.markCarried(st) + C.dateCountdowns(st) + C.fixDueDates(st);
     const sourced = C.findSources(st, inf);
     if (sourced) console.log(LOG, `${sourced} entr${sourced === 1 ? 'y' : 'ies'} filed under the message they came from`);
@@ -311,7 +313,28 @@ async function importMilestoneBook(st, quiet = false) {
 
 const profiles = () => ctx().extensionSettings.connectionManager?.profiles || [];
 
-async function callModel(messages, tokens, { profile = cfg().profile, preset = false } = {}) {
+/** 1.19.2: requests on their way, so that Stop (or leaving the chat) really cancels them. */
+const flying = new Set();
+const stoppedError = (left) => Object.assign(new Error(left ? 'The chat changed.' : 'Stopped.'), { stopped: true, left: !!left });
+/** Cancels what's running. SillyTavern passes the cancel on, so the model stops writing too. */
+function stopNow() {
+    stopFlag = busy; // only what's running now
+    const n = flying.size;
+    for (const f of [...flying]) f.cancel(false);
+    toastr.info(n || busy ? 'Stopped.' : 'Nothing is running.', 'Chronicle');
+}
+async function callModel(messages, tokens, o) {
+    if (busy && stopFlag) throw stoppedError(false); // stopped between two requests
+    const ac = new AbortController(), f = { id: chatId() };
+    const cancelled = new Promise((_, no) => { f.cancel = (left) => { no(stoppedError(left)); ac.abort(); }; });
+    flying.add(f);
+    try {
+        const asked = askModel(messages, tokens, { ...o, signal: ac.signal });
+        asked.catch(() => {}); // after a cancel nobody is waiting for this one
+        return await Promise.race([asked, cancelled]);
+    } finally { flying.delete(f); }
+}
+async function askModel(messages, tokens, { profile = cfg().profile, preset = false, signal = null } = {}) {
     const c = ctx(), s = cfg();
     const all = profiles();
     const p = all.find((x) => x.id === profile) || null;
@@ -320,7 +343,7 @@ async function callModel(messages, tokens, { profile = cfg().profile, preset = f
         const temp = Number(s.temperature);
         let res;
         try {
-            res = await c.ConnectionManagerRequestService.sendRequest(p.id, messages, tokens, { extractData: true, includePreset: preset, stream: false }, !preset && Number.isFinite(temp) ? { temperature: temp } : {});
+            res = await c.ConnectionManagerRequestService.sendRequest(p.id, messages, tokens, { extractData: true, includePreset: preset, stream: false, signal }, !preset && Number.isFinite(temp) ? { temperature: temp } : {});
         } catch (e) {
             // SillyTavern only says "API request failed"; the reason is underneath
             const why = e?.cause?.error?.message || e?.cause?.message || (typeof e?.cause === 'string' ? e.cause : '');
@@ -471,11 +494,12 @@ async function run({ all = false, force = false, settle = false } = {}) {
     } catch (e) {
         // 1.19.1: another chat is open now: the error belongs to the one that was left, so it isn't written here
         if (chatId() !== id) console.log(LOG, 'reading dropped: the chat changed', e?.message || e);
+        else if (e?.stopped) console.log(LOG, 'reading stopped');
         else {
             console.error(LOG, e);
             const st2 = getState();
             if (st2) { st2.lastError = e?.message || String(e); save(); }
-            toastr.warning(`Chronicle couldn't read the latest messages: ${esc(e?.message || e)}`, 'Chronicle');
+            toastr.warning(`Chronicle couldn't read the latest messages: ${String(e?.message || e)}`, 'Chronicle');
         }
     } finally {
         busy = false; progress.text = '';
@@ -684,11 +708,11 @@ async function checksAfterReading(b, inf, at, touched) {
 }
 
 /** The same check on demand (⋯ menu, /chronicle ends), against the newest messages. */
-/** Closes what's finished, without a word (before a chapter ends). */
+/** Closes what's finished, without a word (before a chapter ends). @returns {boolean} false: stopped */
 async function closeFinished() {
-    if (busy || !getState()) return;
+    if (busy || !getState()) return true;
     busy = true; stopFlag = false;
-    try { reconcileNow(); await endsRound(); } finally { busy = false; progress.text = ''; updateInjection(); changed(); }
+    try { reconcileNow(); await endsRound(); return !stopFlag; } finally { busy = false; progress.text = ''; updateInjection(); changed(); }
 }
 function endsRound() {
     const inf = info(), xs = inf.filter((x) => x.usable).slice(-8);
@@ -704,6 +728,7 @@ async function checkEndsNow() {
         reconcileNow();
         r = await endsRound();
     } finally { busy = false; progress.text = ''; updateInjection(); changed(); }
+    if (stopFlag) return;
     if (!r) return toastr.warning('The reading model\'s answer couldn\'t be used. Nothing was changed.', 'Chronicle');
     const n = (k, w) => (k ? `${k} ${w}` : '');
     toastr.success([n(r.closed + r.done, 'finished'), n(r.updated, 'brought up to date'), n(r.merged, 'merged'), n(r.plans, r.plans === 1 ? 'new plan' : 'new plans')].filter(Boolean).join(', ') || 'Nothing to change.', 'Chronicle');
@@ -752,7 +777,7 @@ async function checkLeaksNow() {
         const r = await leakJob;
         if (!r) toastr.warning('The reading model\'s answer couldn\'t be used.', 'Chronicle');
         else if (!r.length) toastr.success('Nothing in the newest reply looks like a leak.', 'Chronicle');
-    } catch (e) { toastr.warning(`Couldn't check the reply: ${esc(e?.message || e)}`, 'Chronicle'); } finally { leakJob = null; }
+    } catch (e) { if (!e?.stopped) toastr.warning(`Couldn't check the reply: ${String(e?.message || e)}`, 'Chronicle'); } finally { leakJob = null; }
 }
 /** The note under a flagged reply. Belongs to that exact text: another swipe or an edit doesn't carry it. */
 function renderLeaks() {
@@ -942,7 +967,7 @@ async function checkWhoAll() {
         busy = false; progress.text = '';
         changed();
     }
-    if (failed) toastr.warning("The reading model's answers couldn't be used. What was found so far is kept; run it again to go on from there.", 'Chronicle');
+    if (failed && !stopFlag) toastr.warning("The reading model's answers couldn't be used. What was found so far is kept; run it again to go on from there.", 'Chronicle');
     else if (!stopFlag) toastr.success('Worked out who was told what.', 'Chronicle');
 }
 
@@ -965,8 +990,9 @@ async function suggestBundles() {
         console.log(LOG, 'bundle proposals', out);
         return out;
     } catch (e) {
+        if (e?.stopped) return null;
         console.warn(LOG, 'bundle request failed', e);
-        toastr.warning(`Couldn't ask for bundles: ${esc(e?.message || e)}`, 'Chronicle');
+        toastr.warning(`Couldn't ask for bundles: ${String(e?.message || e)}`, 'Chronicle');
         return null;
     } finally {
         busy = false; progress.text = '';
@@ -1090,7 +1116,7 @@ async function readEarlierChapters({ ask = true } = {}) {
     if (!hasChat()) return false;
     const c = ctx();
     let chapters;
-    try { chapters = await earlierChapters(); } catch (e) { toastr.warning(esc(e?.message || e), 'Chronicle'); return false; }
+    try { chapters = await earlierChapters(); } catch (e) { toastr.warning(String(e?.message || e), 'Chronicle'); return false; }
     if (!chapters.length) { toastr.info('This chat has no earlier chapter.', 'Chronicle'); return false; }
     const toRead = chapters.filter((x) => !x.meta?.chronicle);
     const chars = toRead.reduce((n, x) => n + x.messages.reduce((m, y) => m + (y?.is_system ? 0 : String(y?.mes || '').length), 0), 0);
@@ -1113,8 +1139,9 @@ async function readEarlierChapters({ ask = true } = {}) {
         toastr.success(`Brought in from ${chapters.map((x) => x.name).join(', ')}: ${r.memories} memories, ${r.threads} threads, ${r.events} timeline events, ${r.scenes} scenes.`, 'Chronicle', { timeOut: 10000 });
         return true;
     } catch (e) {
+        if (e?.stopped) { toastr.info("Nothing from the earlier chapters was saved; run it again when you're ready.", 'Chronicle'); return false; }
         console.error(LOG, e);
-        toastr.warning(esc(e?.message || e), 'Chronicle');
+        toastr.warning(String(e?.message || e), 'Chronicle');
         return false;
     } finally {
         busy = false; progress.text = '';
@@ -1399,7 +1426,7 @@ function chatTitle() {
 const uiApp = {
     ctx, cfg, saveCfg, buf, ownership, getState, save, info, hasChat, chatTitle,
     storyNow, storyNowAt, storyText, recallText, recentText: () => recentText(cfg().recallScan), clockOf: (t) => clockOf(t),
-    isBusy: () => busy, progress: () => progress.text, stop: () => { stopFlag = true; toastr.info('Stopping after the current request…', 'Chronicle'); },
+    isBusy: () => busy, progress: () => progress.text, stop: () => stopNow(),
     run: () => run({ force: true }), tidyAll, readWholeChat, checkWhoAll, checkEndsNow, checkLeaksNow, suggestBundles, whoText, reminderText, sceneNoteText, clearMemory, restoreCleared, readEarlierChapters, earlierPending, newScene,
     start: async () => { await startState({ fresh: true }); changed(); },
     carryNow: () => carryNow(),
@@ -1418,9 +1445,20 @@ async function readForChapter() {
     // milestones waiting on settling messages go onto the timeline now: the next chapter only has a few of those messages
     const inf = info(), live = new Set(inf.map((x) => x.key));
     if (C.foldHeld(st0, live, new Set(), (k) => inf.find((x) => x.key === k)?.time)) { save(); changed(); }
+    // 1.19.2: stretches that were skipped as unreadable get one more go before the chapter ends
+    if (st0.skipped?.length) {
+        for (const k of st0.skipped) delete st0.done[k];
+        st0.skipped = []; st0.retry = null; st0.skippedLast = false;
+        save();
+    }
+    stopFlag = false;
     await run({ all: true, force: true, settle: true });
     const st = getState();
-    return { unread: st ? C.pendingIndices(info(), st, false, 0).length : 0, error: st?.lastError || null };
+    if (!st) return { unread: 0, error: null, stopped: stopFlag };
+    // skipped again: those count as read for the reader, but nothing from them is remembered
+    const now = info(), gone = new Set(st.skipped || []);
+    const left = [...C.pendingIndices(now, st, false, 0).map((x) => (typeof x === 'object' ? x.i : x)), ...now.filter((x) => x.usable && gone.has(x.key)).map((x) => x.i)].sort((a, b) => a - b);
+    return { unread: left.length, from: left[0], to: left[left.length - 1], error: st.lastError || null, stopped: stopFlag };
 }
 
 const openPanel = (o) => UI.open(o);
@@ -1623,7 +1661,7 @@ function registerCommand() {
             else if (cmd === 'scene') newScene();
             else if (cmd === 'window') openPanel({ mode: 'float' });
             else if (cmd === 'full') openPanel({ mode: 'full' });
-            else if (cmd === 'stop') stopFlag = true;
+            else if (cmd === 'stop') stopNow();
             else if (cmd === 'status') { const st = getState(); return st ? storyText(st) : ''; }
             return '';
         },
@@ -1657,7 +1695,7 @@ jQuery(() => {
         globalThis.Chronicle = api;
         UI.initUI(uiApp);
         addSettings();
-        CH.init({ ctx, esc, cfg, saveCfg, chatId, getState, callModel, profiles, archiveNow, info, fetchArchive, addToArchive, loadChatFile, readForChapter, closeFinished, changed, isBusy: () => busy });
+        CH.init({ ctx, esc, cfg, saveCfg, chatId, getState, callModel, profiles, archiveNow, info, fetchArchive, addToArchive, loadChatFile, readForChapter, closeFinished, stop: stopNow, changed, isBusy: () => busy });
         registerCommand();
         registerMacros();
         $('#extensionsMenu').append($('<div id="chronicle_menu" class="list-group-item flex-container flexGap5 interactable" tabindex="0"><div class="fa-solid fa-book-journal-whills extensionsMenuExtensionButton"></div><span>Chronicle</span></div>').on('click', () => openPanel()));
@@ -1675,6 +1713,7 @@ jQuery(() => {
             freshInfo();
             clearTimeout(timer);
             stopFlag = busy; // a reading for the old chat is thrown away when it comes back
+            for (const f of [...flying]) if (f.id !== chatId()) f.cancel(true); // 1.19.2: and not waited for
             reconcileNow();
             updateInjection();
             UI.chatChanged();

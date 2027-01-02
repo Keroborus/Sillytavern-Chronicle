@@ -14,6 +14,13 @@ const ctx = () => app.ctx();
 const esc = (s) => app.esc(s);
 const cfg = () => app.cfg();
 const say = (t, ms = 2500) => toastr.info(t, 'Chronicle', { timeOut: ms });
+/** Shows what's being worked on, with a Stop button, for as long as `fn` runs. */
+async function working(text, fn) {
+    const $t = toastr.info(`${esc(text)}<br><button type="button" class="menu_button chr-ch-stop">Stop</button>`, 'Chronicle', { timeOut: 0, extendedTimeOut: 0, tapToDismiss: false, escapeHtml: false });
+    $t?.find?.('.chr-ch-stop').on('click', (e) => { e.stopPropagation(); app.stop(); });
+    try { return await fn(); } finally { if ($t) try { toastr.clear($t, { force: true }); } catch { /* already gone */ } }
+}
+const stopped = () => Object.assign(new Error('Stopped.'), { stopped: true });
 
 // ───────────────────────────── names (from Chapters) ─────────────────────────────
 
@@ -143,19 +150,17 @@ const range = (n, parts) => (parts > 1 ? [1, Math.max(2, Math.ceil(8 / parts))] 
 async function writeScenesOf(x, note) {
     const parts = C.scriptParts(x.script, roomFor()), out = [];
     for (const [i, p] of parts.entries()) {
-        say(`Writing the key scenes of chapter ${x.n}${parts.length > 1 ? `, part ${i + 1} of ${parts.length}` : ''}…`, 5000);
         const count = range(x.script.length, parts.length);
-        const data = await ask(C.keyScenesRequest({ user: ctx().name1, char: ctx().name2, n: x.n, material: `# ${parts.length > 1 ? `Part ${i + 1} of the chapter` : 'The chapter'}, word for word\n${p.text}`, count, note }), 'the key scenes');
+        const data = await working(`Writing the key scenes of chapter ${x.n}${parts.length > 1 ? `, part ${i + 1} of ${parts.length}` : ''}…`, () => ask(C.keyScenesRequest({ user: ctx().name1, char: ctx().name2, n: x.n, material: `# ${parts.length > 1 ? `Part ${i + 1} of the chapter` : 'The chapter'}, word for word\n${p.text}`, count, note }), 'the key scenes'));
         out.push(...C.readKeyScenes(data, x.main, count[1]));
     }
     return out.slice(0, 12).map((s) => ({ ...s, on: true }));
 }
 async function writeHandover(x, scenes, note) {
-    say(`Writing the summary and the pages of chapter ${x.n}…`, 5000);
     const parts = C.scriptParts(x.script, roomFor()), whole = parts.length === 1;
     // too long to read in one go: Chronicle's record and the scene notes stand in for the parts before the last
     const material = whole ? parts[0].text : [x.record, scenes.length ? `# Key scenes, written from the full text\n${scenes.map((s) => `- ${s.title}${s.when ? ` (${s.when})` : ''}, there: ${s.there.join(', ')}. ${s.text}`).join('\n')}` : '', `# The last part of the chapter, word for word\n${parts[parts.length - 1].text}`].filter(Boolean).join('\n\n');
-    const data = await ask(C.handoverRequest({ user: ctx().name1, char: ctx().name2, n: x.n, people: x.people, material, whole, pages: x.pages, before: x.before, note }), 'the summary');
+    const data = await working(`Writing the summary and the pages of chapter ${x.n}…`, () => ask(C.handoverRequest({ user: ctx().name1, char: ctx().name2, n: x.n, people: x.people, material, whole, pages: x.pages, before: x.before, note }), 'the summary'));
     const r = C.readHandover(data, { people: x.people, main: x.main, shown: new Set(x.script.map((y) => y.i)) });
     if (!r) throw new Error("The model's answer had no usable summary.");
     return r;
@@ -170,12 +175,14 @@ async function getHandover(x) {
     let d = null, note = '', keep = {}, what = 'all';
     for (;;) {
         try {
-            const scenes = what === 'main' && d ? d.scenes : await writeScenesOf(x, note).catch((e) => { if (roomFor() < 40000) throw e; console.warn(LOG, 'key scenes failed', e); toastr.warning(`The key scenes couldn't be written (${esc(e?.message || e)}). You can try them again in the next window.`, 'Chronicle', { timeOut: 9000 }); return []; });
+            const scenes = what === 'main' && d ? d.scenes : await writeScenesOf(x, note).catch((e) => { if (e?.stopped || roomFor() < 40000) throw e; console.warn(LOG, 'key scenes failed', e); toastr.warning(`The key scenes couldn't be written (${String(e?.message || e)}). You can try them again in the next window.`, 'Chronicle', { timeOut: 9000 }); return []; });
             const main = what === 'scenes' && d ? d : await writeHandover(x, scenes, note);
             d = { ...main, scenes };
         } catch (e) {
-            console.error(LOG, e);
-            if (!(await c.Popup.show.confirm("That didn't work", `${esc(e?.message || e)}<br><br>Nothing has been changed yet.`, { okButton: 'Try again', cancelButton: d ? 'Back to the last version' : x.skip ? 'Skip this one' : 'Stop here' }))) { if (!d) return null; } else continue;
+            // stopped while trying again: back to the version there was; otherwise the whole thing ends here
+            if (e?.stopped) { if (!d || e.left) throw e; }
+            else console.error(LOG, e);
+            if (!e?.stopped && !(await c.Popup.show.confirm("That didn't work", `${esc(e?.message || e)}<br><br>Nothing has been changed yet.`, { okButton: 'Try again', cancelButton: d ? 'Back to the last version' : x.skip ? 'Skip this one' : 'Stop here' }))) { if (!d) return null; } else if (!e?.stopped) continue;
         }
         const out = await review(x, d, note, keep);
         if (out.action === 'use') return out;
@@ -328,10 +335,10 @@ export function carriedState(st, ids, msgs, user) {
 }
 async function move(o) {
     const c = ctx(), id0 = app.chatId();
-    say('Reading the last messages…', 4000);
-    const read = await app.readForChapter();
-    if (read.unread > 0 && !(await c.Popup.show.confirm('Chronicle is behind', `Chronicle couldn't read the last ${read.unread} message${read.unread === 1 ? '' : 's'}${read.error ? ` (${esc(read.error)})` : ''}. They won't be in its memory after the move. Start the next chapter anyway?`, { okButton: 'Continue', cancelButton: 'Stop here' }))) return say('Stopped. Nothing was moved.');
-    await app.closeFinished();
+    const read = await working('Reading the last messages…', () => app.readForChapter());
+    if (read.stopped) throw stopped();
+    if (read.unread > 0 && !(await c.Popup.show.confirm('Some messages couldn\'t be read', `Chronicle couldn't read ${read.unread} message${read.unread === 1 ? '' : 's'} (${read.from === read.to ? `#${read.from}` : `between #${read.from} and #${read.to}`})${read.error ? `: ${esc(read.error)}` : '.'}<br><br>Its own memories won't have anything from ${read.unread === 1 ? 'it' : 'them'}. The summary, the pages and the key scenes still will: they're written from the whole chapter. Start the next chapter anyway?`, { okButton: 'Continue', cancelButton: 'Stop here' }))) return say('Stopped. Nothing was moved.');
+    if (!(await working('Closing what\'s finished…', () => app.closeFinished()))) throw stopped();
     if (app.chatId() !== id0) throw new Error('The chat changed. Nothing was moved.');
     const st = app.getState();
     const n = Number(ctx().chatMetadata.chapters?.n) || numberIn(o.oldName) || 1;
@@ -391,6 +398,7 @@ async function guarded(title, fn) {
     if (app.isBusy()) return say('Chronicle is reading. Try again when it\'s done.');
     busy = true;
     try { await fn(); } catch (e) {
+        if (e?.stopped) { say(e.left ? 'The chat changed, so writing the chapter stopped. Nothing more was changed.' : 'Stopped. Nothing more was changed.', 6000); return; }
         console.error(LOG, e);
         await ctx().Popup.show.text(title, esc(e?.message || String(e)));
     } finally { busy = false; }
@@ -429,9 +437,9 @@ export async function openNext() {
                 if (!oldName || !newName) return no('Both chapters need a name.');
                 if (oldName.toLowerCase() === newName.toLowerCase()) return no('The two chapters need different names.');
                 try {
-                    if (oldName.toLowerCase() !== id.toLowerCase() && await fileExists(oldName)) return no(`There's already a chat called "${esc(oldName)}".`);
-                    if (await fileExists(newName)) return no(`There's already a chat called "${esc(newName)}".`);
-                } catch (e) { return no(esc(e.message)); }
+                    if (oldName.toLowerCase() !== id.toLowerCase() && await fileExists(oldName)) return no(`There's already a chat called "${String(oldName)}".`);
+                    if (await fileExists(newName)) return no(`There's already a chat called "${String(newName)}".`);
+                } catch (e) { return no(String(e.message)); }
                 const people = splitKeys($d.find('#chr_ch_people').val()).slice(0, 5);
                 if (!people.length) return no('Name at least one character to write a page for.');
                 picked = { oldName, newName, people, scene: !!$d.find('#chr_ch_scene').prop('checked'), keep: Math.max(1, Math.min(20, Number($d.find('#chr_ch_keep').val()) || 5)), profile: String($d.find('#chr_ch_profile').val() || '') };
@@ -513,7 +521,7 @@ export async function goTo(which) {
     const name = ctx().chatMetadata.chapters?.[which];
     if (!name) return toastr.info(`This chat has no ${which === 'prev' ? 'previous' : 'next'} chapter.`, 'Chronicle');
     if (busy) return say('A chapter is already being worked on.');
-    if (!(await fileExists(name))) return toastr.warning(`Couldn't find the chat "${esc(name)}". It may have been renamed.`, 'Chronicle');
+    if (!(await fileExists(name))) return toastr.warning(`Couldn't find the chat "${String(name)}". It may have been renamed.`, 'Chronicle');
     await ctx().openCharacterChat(name);
 }
 export const links = () => ctx().chatMetadata?.chapters || {};

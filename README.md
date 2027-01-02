@@ -104,6 +104,15 @@ Scenes and timeline entries of a chapter that has its summary aren't sent a seco
 
 **Threads you reopen (1.18.1).** Bring back or reopen a resolved thread and it stays open until you resolve it yourself. No check, tidy or passed date closes it. A due date that lies before the thread began is removed as a misreading.
 
+## When a reading fails, and Stop (1.19.1, 1.19.2)
+
+- An answer Chronicle can't read (usually cut off for length) is asked for again with fewer messages: half, a quarter, an eighth. After four failures in a row that small piece is skipped, so it can't hold up the rest. *Read whole chat* tries skipped messages again, and so does *Next chapter…*, which tells you if some still can't be read. If the model can't give a readable answer at all, nothing more is skipped; Chronicle asks you to check the reading model.
+- **Stop** cancels the request that's running, and the model stops writing. What was already recorded stays; the messages that weren't finished are read next time. While a chapter is being written, the Stop button is on the message in the corner. Without a connection profile (the model selected now), Chronicle stops waiting but can't cancel the request itself.
+- Leaving the chat cancels its requests too.
+- What's recalled, and who's in the scene, is worked out once your new message is in the chat, so the first reply already has it.
+
+**Deleting messages (1.19.3).** What was recorded from a message goes when you delete it, including entries whose wording you corrected by hand. If you only edit the message, your correction stays. Entries you added yourself stay until you remove them.
+
 ## Relative times and deadlines
 
 - **Relative times.** Every date the story model sees comes with how long ago it was, counted from the tracker's current time: "First kiss: Friday, December 13, 2024, 12:48 AM (21 hours ago)", "Frigga's parlor (yesterday)". The model never has to work out dates itself, which is where "a week ago" mistakes come from. Switch it off in the settings if you like.

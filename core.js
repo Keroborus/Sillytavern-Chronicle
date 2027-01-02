@@ -114,6 +114,7 @@ function fnv(s) {
 const normText = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
 
 /** Stable id of one message as it is now: changes when the message is edited or swiped. */
+const KEY_DATE = fnv('').length;
 export const messageKey = (m) => fnv(String(m?.send_date ?? '')) + fnv(normText(m?.mes));
 
 // ─────────────────────────────── time zones written by the tracker ("7:50 PM PST") ───────────────────────────────
@@ -251,6 +252,63 @@ const clean = (v) => {
  * previous one when only the update's message is gone. Settled pieces (key null) stay.
  * @returns {number} how many pieces changed
  */
+/**
+ * 1.19.3: wording changed by hand belongs to the message the entry came from, as the wording before it did: delete the
+ * message and the corrected version goes too. Without a source (added by hand, carried over) there's none to inherit.
+ */
+export function pushHand(item, text) {
+    const k = item.v[item.v.length - 1]?.k ?? null;
+    item.v.push({ text, k, hand: true });
+    return item;
+}
+/** The message a key names, when only its text was changed since (the key is its send date and its text). */
+const sameMessage = (k, info) => { const d = k.slice(0, KEY_DATE); return info.find((x) => x.date != null && x.key.slice(0, KEY_DATE) === d) || null; };
+/**
+ * 1.19.3, before reconcile:
+ *  - a correction stays when its message was only edited, not deleted;
+ *  - corrections from before 1.19.3 lost their source: they get it back, or, when that message is gone, are retired.
+ * @returns {{linked: number, gone: number}}
+ */
+export function fixHandLinks(st, info) {
+    const r = { linked: 0, gone: 0 }, live = new Set(info.map((x) => x.key));
+    // in later chapters, and with earlier ones read in, message numbers and missing sources mean something else
+    const own = !(st.chapterN > 1) && !st.imported.length;
+    /** @returns {string|null|undefined} the key; null: that message is gone; undefined: can't tell */
+    const source = (o, when) => {
+        if (!own || o.goneOnce || o.carried || o.origin === 'manual' || o.origin === 'import' || !Number.isFinite(o.msg) || !o.created) return undefined;
+        const x = info[o.msg];
+        if (!x || (x.date && x.date > o.created)) return null; // what's there now was written after this was recorded
+        return x.usable && when && x.time === when ? x.key : undefined;
+    };
+    for (const o of [...st.memories, ...st.threads]) {
+        for (let i = 0; i < o.v.length; i++) {
+            const v = o.v[i];
+            if (v.k && v.hand && !live.has(v.k)) { const x = sameMessage(v.k, info); if (x) { v.k = x.key; r.linked++; } }
+            if (v.k != null || v.k0 || v.pf || i === 0 || !o.v[i - 1].k) continue;
+            v.k = o.v[i - 1].k; v.hand = true; r.linked++;
+        }
+        const v = o.v[o.v.length - 1];
+        if (o.v.some((y) => y.k != null || y.k0 || y.pf) || o.retired || o.status === 'closed') continue;
+        const k = source(o, o.when || o.opened);
+        if (k) { v.k = k; v.hand = true; r.linked++; }
+        else if (k === null) {
+            r.gone++;
+            o.goneOnce = true; // brought back by the user, it stays
+            o.updated = Date.now();
+            if (o.status) Object.assign(o, { status: 'closed', resolution: 'The message this came from was deleted.', closeK: null });
+            else Object.assign(o, { retired: true, tidied: 'gone' });
+        }
+    }
+    for (const e of st.timeline) {
+        if (!e.hand) continue;
+        if (e.k) { if (!live.has(e.k)) { const x = sameMessage(e.k, info); if (x) { e.k = x.key; r.linked++; } } continue; }
+        if (e.hidden || e.pf) continue;
+        const k = source(e, e.when);
+        if (k) { e.k = k; r.linked++; }
+        else if (k === null) { e.hidden = true; e.tidied = 'gone'; e.goneOnce = true; r.gone++; }
+    }
+    return r;
+}
 export function reconcile(st, liveKeys) {
     const live = liveKeys instanceof Set ? liveKeys : new Set(liveKeys);
     const ok = (k) => k == null || live.has(k);
@@ -3019,6 +3077,9 @@ export function unshelve(st, archive, uid) {
 export function pruneKeys(st, keys) {
     for (const f of ['done', 'breaks', 'whoDone', 'times']) if (st[f] && typeof st[f] === 'object') st[f] = Object.fromEntries(Object.entries(st[f]).filter(([k]) => keys.has(k)));
     st.leaks = {};
+    // 1.19.2: what couldn't be read stayed behind; the new chapter starts without the old one's failures
+    st.skipped = asList(st.skipped).filter((k) => keys.has(k));
+    st.retry = null; st.skippedLast = false;
 }
 
 /** Everything recorded about chapter `n`, for its summary: scenes, events, what was settled. */
